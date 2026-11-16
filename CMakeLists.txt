@@ -174,8 +174,10 @@ endif()
 
 if(APF_ENABLE_ASAN)
   if(MSVC)
-    target_compile_options(apf_project_warnings INTERFACE /fsanitize=address /Oy-)
-    target_link_options(apf_project_warnings INTERFACE /INCREMENTAL:NO)
+    # Debug information keeps sanitizer reports symbolized; without it MSVC
+    # warns (C5072), which /WX turns into a build failure in Release.
+    target_compile_options(apf_project_warnings INTERFACE /fsanitize=address /Oy- /Zi)
+    target_link_options(apf_project_warnings INTERFACE /INCREMENTAL:NO /DEBUG)
     message(STATUS "Accelerator Partition Fabric: MSVC AddressSanitizer enabled")
   else()
     target_compile_options(apf_project_warnings INTERFACE -fsanitize=address -fno-omit-frame-pointer)

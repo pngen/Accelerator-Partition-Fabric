@@ -2,6 +2,7 @@
 
 #include "apf/result.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -33,6 +34,9 @@ struct Endpoint {
 class TcpSocket {
  public:
   TcpSocket() noexcept = default;
+  /// Takes ownership of handle. A valid socket keeps the socket subsystem
+  /// initialized until it is closed, so closing a listener or another socket
+  /// never tears down a connection that is still open.
   explicit TcpSocket(std::uintptr_t handle) noexcept;
   ~TcpSocket();
 
@@ -57,7 +61,9 @@ class TcpSocket {
   std::uintptr_t native_handle() const noexcept;
 
  private:
-  std::uintptr_t handle_{static_cast<std::uintptr_t>(~static_cast<std::uintptr_t>(0))};
+  // Atomic so that a close racing another close releases the handle and its
+  // subsystem reference exactly once.
+  std::atomic<std::uintptr_t> handle_{static_cast<std::uintptr_t>(~static_cast<std::uintptr_t>(0))};
 };
 
 /// Blocking TCP listener.
@@ -80,7 +86,7 @@ class TcpListener {
   const Endpoint& endpoint() const noexcept { return endpoint_; }
 
  private:
-  std::uintptr_t handle_{static_cast<std::uintptr_t>(~static_cast<std::uintptr_t>(0))};
+  std::atomic<std::uintptr_t> handle_{static_cast<std::uintptr_t>(~static_cast<std::uintptr_t>(0))};
   Endpoint endpoint_{};
 };
 

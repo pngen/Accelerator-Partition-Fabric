@@ -21,6 +21,8 @@ struct Session {
   std::string backend;
   bool worker_session{false};
   std::atomic<bool> closed{false};
+  // Set as the session thread's last act, once it no longer needs any lock.
+  std::atomic<bool> finished{false};
   std::thread thread;
   std::mutex send_mutex;
   std::uint64_t sequence{0};
@@ -307,6 +309,18 @@ Status PartitionCoordinator::start() {
       auto session = std::make_shared<Session>(std::move(socket.value()), impl_->limits);
       {
         std::lock_guard<std::mutex> lock(impl_->sessions_mutex);
+        // A finished session is joined and dropped, so the limit bounds the
+        // sessions that are live rather than every session ever accepted.
+        for (auto it = impl_->sessions.begin(); it != impl_->sessions.end();) {
+          if ((*it)->finished.load()) {
+            if ((*it)->thread.joinable()) {
+              (*it)->thread.join();
+            }
+            it = impl_->sessions.erase(it);
+          } else {
+            ++it;
+          }
+        }
         if (impl_->sessions.size() >= impl_->limits.max_workers) {
           session->channel.close();
           continue;
@@ -349,6 +363,7 @@ Status PartitionCoordinator::start() {
           impl_->abandon_worker(worker, boot,
                                 "worker incarnation disconnected before acknowledging");
         }
+        session->finished.store(true);
       });
       session->thread = std::move(thread);
     }

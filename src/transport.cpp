@@ -113,63 +113,70 @@ Result<Endpoint> Endpoint::parse(std::string_view text) {
   return endpoint;
 }
 
-TcpSocket::TcpSocket(std::uintptr_t handle) noexcept : handle_(handle) {}
+TcpSocket::TcpSocket(std::uintptr_t handle) noexcept : handle_(handle) {
+  // Every open socket holds its own reference to the socket subsystem; on
+  // Windows, the last release (WSACleanup) resets every socket still open.
+  if (handle != kInvalidSocket) {
+    (void)initialize_network();
+  }
+}
 
 TcpSocket::~TcpSocket() { close(); }
 
-TcpSocket::TcpSocket(TcpSocket&& other) noexcept : handle_(other.handle_) {
-  other.handle_ = kInvalidSocket;
-}
+TcpSocket::TcpSocket(TcpSocket&& other) noexcept
+    : handle_(other.handle_.exchange(kInvalidSocket)) {}
 
 TcpSocket& TcpSocket::operator=(TcpSocket&& other) noexcept {
   if (this != &other) {
     close();
-    handle_ = other.handle_;
-    other.handle_ = kInvalidSocket;
+    handle_.store(other.handle_.exchange(kInvalidSocket));
   }
   return *this;
 }
 
-bool TcpSocket::valid() const noexcept { return handle_ != kInvalidSocket; }
+bool TcpSocket::valid() const noexcept { return handle_.load() != kInvalidSocket; }
 
 void TcpSocket::close() noexcept {
-  if (handle_ == kInvalidSocket) {
+  const std::uintptr_t handle = handle_.exchange(kInvalidSocket);
+  if (handle == kInvalidSocket) {
     return;
   }
 #if defined(_WIN32)
-  closesocket(to_socket(handle_));
+  closesocket(to_socket(handle));
 #else
-  ::close(to_socket(handle_));
+  ::close(to_socket(handle));
 #endif
-  handle_ = kInvalidSocket;
+  (void)shutdown_network();
 }
 
 void TcpSocket::shutdown_both() noexcept {
-  if (handle_ == kInvalidSocket) {
+  const std::uintptr_t handle = handle_.load();
+  if (handle == kInvalidSocket) {
     return;
   }
 #if defined(_WIN32)
-  shutdown(to_socket(handle_), SD_BOTH);
+  shutdown(to_socket(handle), SD_BOTH);
 #else
-  shutdown(to_socket(handle_), SHUT_RDWR);
+  shutdown(to_socket(handle), SHUT_RDWR);
 #endif
 }
 
 void TcpSocket::set_nodelay(bool enabled) noexcept {
-  if (handle_ == kInvalidSocket) {
+  const std::uintptr_t handle = handle_.load();
+  if (handle == kInvalidSocket) {
     return;
   }
   const int value = enabled ? 1 : 0;
 #if defined(_WIN32)
-  (void)setsockopt(to_socket(handle_), IPPROTO_TCP, TCP_NODELAY,
+  (void)setsockopt(to_socket(handle), IPPROTO_TCP, TCP_NODELAY,
                    reinterpret_cast<const char*>(&value), sizeof(value));
 #else
-  (void)setsockopt(to_socket(handle_), IPPROTO_TCP, TCP_NODELAY, &value, sizeof(value));
+  (void)setsockopt(to_socket(handle), IPPROTO_TCP, TCP_NODELAY, &value, sizeof(value));
 #endif
 }
 
 Status TcpSocket::send_all(const std::uint8_t* data, std::size_t size) {
-  if (handle_ == kInvalidSocket) {
+  if (handle_.load() == kInvalidSocket) {
     return failure(ErrorCode::Closed, "socket is not connected");
   }
   std::size_t sent = 0;
@@ -177,10 +184,10 @@ Status TcpSocket::send_all(const std::uint8_t* data, std::size_t size) {
     const std::size_t remaining = size - sent;
     const int chunk = static_cast<int>(std::min<std::size_t>(remaining, 1u << 20));
 #if defined(_WIN32)
-    const int written = ::send(to_socket(handle_), reinterpret_cast<const char*>(data + sent),
+    const int written = ::send(to_socket(handle_.load()), reinterpret_cast<const char*>(data + sent),
                                chunk, 0);
 #else
-    const ssize_t written = ::send(to_socket(handle_), data + sent, static_cast<std::size_t>(chunk),
+    const ssize_t written = ::send(to_socket(handle_.load()), data + sent, static_cast<std::size_t>(chunk),
                                    MSG_NOSIGNAL);
 #endif
     if (written <= 0) {
@@ -192,15 +199,16 @@ Status TcpSocket::send_all(const std::uint8_t* data, std::size_t size) {
 }
 
 Result<std::size_t> TcpSocket::recv_some(std::uint8_t* data, std::size_t size) {
-  if (handle_ == kInvalidSocket) {
+  const std::uintptr_t handle = handle_.load();
+  if (handle == kInvalidSocket) {
     return make_error(ErrorCode::Closed, "socket is not connected");
   }
   const int chunk = static_cast<int>(std::min<std::size_t>(size, 1u << 20));
 #if defined(_WIN32)
   const int received =
-      ::recv(to_socket(handle_), reinterpret_cast<char*>(data), chunk, 0);
+      ::recv(to_socket(handle), reinterpret_cast<char*>(data), chunk, 0);
 #else
-  const ssize_t received = ::recv(to_socket(handle_), data, static_cast<std::size_t>(chunk), 0);
+  const ssize_t received = ::recv(to_socket(handle), data, static_cast<std::size_t>(chunk), 0);
 #endif
   if (received == 0) {
     return static_cast<std::size_t>(0);
@@ -227,21 +235,18 @@ Status TcpSocket::recv_exact(std::uint8_t* data, std::size_t size) {
   return success();
 }
 
-std::uintptr_t TcpSocket::native_handle() const noexcept { return handle_; }
+std::uintptr_t TcpSocket::native_handle() const noexcept { return handle_.load(); }
 
 TcpListener::~TcpListener() { close(); }
 
 TcpListener::TcpListener(TcpListener&& other) noexcept
-    : handle_(other.handle_), endpoint_(other.endpoint_) {
-  other.handle_ = kInvalidSocket;
-}
+    : handle_(other.handle_.exchange(kInvalidSocket)), endpoint_(other.endpoint_) {}
 
 TcpListener& TcpListener::operator=(TcpListener&& other) noexcept {
   if (this != &other) {
     close();
-    handle_ = other.handle_;
+    handle_.store(other.handle_.exchange(kInvalidSocket));
     endpoint_ = other.endpoint_;
-    other.handle_ = kInvalidSocket;
   }
   return *this;
 }
@@ -309,7 +314,7 @@ Result<TcpListener> TcpListener::bind(const Endpoint& endpoint, int backlog) {
     return make_error(ErrorCode::DeviceUnavailable, "could not listen on the socket");
   }
   TcpListener listener;
-  listener.handle_ = static_cast<std::uintptr_t>(handle);
+  listener.handle_.store(static_cast<std::uintptr_t>(handle));
   listener.endpoint_ = endpoint;
   if (endpoint.port == 0) {
     sockaddr_in address{};
@@ -329,17 +334,18 @@ Result<TcpListener> TcpListener::bind(const Endpoint& endpoint, int backlog) {
 }
 
 Result<TcpSocket> TcpListener::accept() {
-  if (handle_ == kInvalidSocket) {
+  const std::uintptr_t handle = handle_.load();
+  if (handle == kInvalidSocket) {
     return make_error(ErrorCode::Closed, "listener is not bound");
   }
 #if defined(_WIN32)
-  SOCKET accepted = ::accept(to_socket(handle_), nullptr, nullptr);
+  SOCKET accepted = ::accept(to_socket(handle), nullptr, nullptr);
   if (accepted == INVALID_SOCKET) {
     return make_error(ErrorCode::Closed, "accept failed", std::to_string(WSAGetLastError()));
   }
   TcpSocket socket(static_cast<std::uintptr_t>(accepted));
 #else
-  const int accepted = ::accept(to_socket(handle_), nullptr, nullptr);
+  const int accepted = ::accept(to_socket(handle), nullptr, nullptr);
   if (accepted < 0) {
     return make_error(ErrorCode::Closed, "accept failed", std::strerror(errno));
   }
@@ -350,19 +356,19 @@ Result<TcpSocket> TcpListener::accept() {
 }
 
 void TcpListener::close() noexcept {
-  if (handle_ == kInvalidSocket) {
+  const std::uintptr_t handle = handle_.exchange(kInvalidSocket);
+  if (handle == kInvalidSocket) {
     return;
   }
 #if defined(_WIN32)
-  closesocket(to_socket(handle_));
+  closesocket(to_socket(handle));
 #else
-  ::close(to_socket(handle_));
+  ::close(to_socket(handle));
 #endif
-  handle_ = kInvalidSocket;
   (void)shutdown_network();
 }
 
-bool TcpListener::valid() const noexcept { return handle_ != kInvalidSocket; }
+bool TcpListener::valid() const noexcept { return handle_.load() != kInvalidSocket; }
 
 Result<TcpSocket> connect_to(const Endpoint& endpoint) {
   const Status network = initialize_network();
@@ -412,6 +418,9 @@ Result<TcpSocket> connect_to(const Endpoint& endpoint) {
   }
   TcpSocket socket(static_cast<std::uintptr_t>(handle));
   socket.set_nodelay(true);
+  // The socket now holds its own subsystem reference; release the one taken
+  // for the connection attempt.
+  (void)shutdown_network();
   return socket;
 }
 

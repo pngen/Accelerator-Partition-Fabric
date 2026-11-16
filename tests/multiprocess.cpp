@@ -571,3 +571,66 @@ APF_TEST(multiprocess_no_orphan_processes_after_tests) {
   CHECK_EQ(code.value(), 0);
   CHECK(!child.value().running());
 }
+
+APF_TEST(multiprocess_shutdown_reaches_open_connections) {
+  const Result<std::string> directory = make_temp_directory("apf-mp-shutdown");
+  REQUIRE(directory.ok());
+  const std::string work = directory.value();
+  Result<std::unique_ptr<CoordinatorProcess>> coordinator =
+      CoordinatorProcess::start(work, "shutdown", false);
+  REQUIRE(coordinator.ok());
+  const Limits limits{};
+  Result<TcpSocket> requester_socket = connect_to(coordinator.value()->endpoint);
+  REQUIRE(requester_socket.ok());
+  Result<TcpSocket> bystander_socket = connect_to(coordinator.value()->endpoint);
+  REQUIRE(bystander_socket.ok());
+  FramedChannel requester(std::move(requester_socket.value()), limits);
+  FramedChannel bystander(std::move(bystander_socket.value()), limits);
+  const auto command_frame = [&limits](CommandKind kind) {
+    CommandRequestMessage request;
+    request.kind = kind;
+    request.reason = "multiprocess shutdown";
+    request.confirmed = true;
+    Frame frame;
+    frame.type = MessageType::CommandRequest;
+    frame.flags = to_flags(FrameFlag::Request);
+    frame.sequence = 1;
+    frame.payload = pack_payload(request, limits);
+    return frame;
+  };
+  // The bystander's session is live before the shutdown: it has been served.
+  REQUIRE(bystander.send(command_frame(CommandKind::InspectSnapshot)).ok());
+  const Result<Frame> inspected = bystander.receive();
+  REQUIRE(inspected.ok());
+  REQUIRE(inspected.value().type == MessageType::CommandResponse);
+
+  REQUIRE(requester.send(command_frame(CommandKind::ShutdownCoordinator)).ok());
+  // Both connections are read only after the coordinator process has exited,
+  // as a slow reader would: what it sent before exiting must still be there.
+  const Result<int> exit_code = coordinator.value()->process.wait();
+  REQUIRE(exit_code.ok());
+  CHECK_EQ(exit_code.value(), 0);
+
+  const Result<Frame> acknowledged = requester.receive();
+  if (!acknowledged.ok()) {
+    std::fprintf(stderr, "shutdown acknowledgement lost: %s\n",
+                 to_string(acknowledged.error()).c_str());
+  }
+  REQUIRE(acknowledged.ok());
+  REQUIRE(acknowledged.value().type == MessageType::CommandResponse);
+  const Result<CommandResponseMessage> response = unpack_payload<CommandResponseMessage>(
+      acknowledged.value().payload.data(), acknowledged.value().payload.size(), limits);
+  REQUIRE(response.ok());
+  CHECK(response.value().accepted);
+
+  // The other open connection is told about the shutdown instead of being reset.
+  const Result<Frame> notice = bystander.receive();
+  if (!notice.ok()) {
+    std::fprintf(stderr, "shutdown notice lost: %s\n", to_string(notice.error()).c_str());
+  }
+  REQUIRE(notice.ok());
+  CHECK(notice.value().type == MessageType::Shutdown);
+  requester.close();
+  bystander.close();
+  CHECK_OK(remove_directory_recursive(work));
+}

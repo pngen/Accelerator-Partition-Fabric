@@ -431,3 +431,24 @@ APF_TEST(adversarial_repeated_start_stop_is_clean) {
     CHECK(live->coordinator->closed());
   }
 }
+
+APF_TEST(adversarial_sessions_beyond_the_session_limit_are_served) {
+  const std::unique_ptr<LiveCoordinator> live = start_coordinator();
+  REQUIRE(live != nullptr);
+  // The limit (64) bounds concurrent sessions. Each client below finishes
+  // before the next connects, so more of them than the limit must be served.
+  int served = 0;
+  for (int attempt = 0; attempt < 80; ++attempt) {
+    const Result<std::unique_ptr<CoordinatorClient>> client = CoordinatorClient::connect(live->endpoint);
+    if (!client.ok()) {
+      continue;
+    }
+    const Result<CommandResponseMessage> snapshot = client.value()->inspect_snapshot();
+    if (snapshot.ok()) {
+      ++served;
+    }
+    client.value()->close();
+  }
+  CHECK(served == 80);
+  CHECK_OK(live->coordinator->stop());
+}

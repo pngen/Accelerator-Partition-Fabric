@@ -1,9 +1,19 @@
 #include "support/test_framework.hpp"
 
+#include <atomic>
 #include <cstring>
 #include <string>
 
 namespace apftest {
+
+namespace {
+
+// Checks may run on helper threads of the test that is running.
+std::atomic<std::size_t> failed_checks{0};
+
+}  // namespace
+
+void record_check_failure() noexcept { failed_checks.fetch_add(1); }
 
 std::vector<TestCase>& registry() {
   static std::vector<TestCase> cases;
@@ -24,6 +34,7 @@ bool check(bool condition, const char* file, int line, const std::string& expres
     return true;
   }
   std::fprintf(stderr, "%s(%d): CHECK failed: %s\n", file, line, expression.c_str());
+  record_check_failure();
   return false;
 }
 
@@ -52,10 +63,18 @@ int run_all(int argc, char** argv) {
     }
     std::printf("[ RUN  ] %s\n", test.name.c_str());
     std::fflush(stdout);
+    failed_checks.store(0);
     try {
       test.fn();
-      std::printf("[  OK  ] %s\n", test.name.c_str());
-      ++passed;
+      const std::size_t failed_count = failed_checks.load();
+      if (failed_count == 0) {
+        std::printf("[  OK  ] %s\n", test.name.c_str());
+        ++passed;
+      } else {
+        std::printf("[ FAIL ] %s (%zu failed check(s))\n", test.name.c_str(), failed_count);
+        failures.push_back(test.name);
+        ++failed;
+      }
     } catch (const Failure& failure) {
       std::printf("[ FAIL ] %s (requirement failed: %s)\n", test.name.c_str(),
                   failure.message.c_str());

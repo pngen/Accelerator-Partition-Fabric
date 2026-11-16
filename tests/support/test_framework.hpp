@@ -54,6 +54,10 @@ std::string display(const T& value) {
   }
 }
 
+/// Counts a failed check against the running test, which then fails even
+/// though it keeps going.
+void record_check_failure() noexcept;
+
 bool check(bool condition, const char* file, int line, const std::string& expression);
 
 template <class T>
@@ -64,6 +68,7 @@ bool check_status(const apf::Result<T>& status, const char* file, int line,
   }
   std::fprintf(stderr, "%s(%d): expected success from %s but got %s\n", file, line,
                expression.c_str(), apf::to_string(status.error()).c_str());
+  record_check_failure();
   return false;
 }
 
@@ -75,6 +80,7 @@ bool check_eq(const A& lhs, const B& rhs, const char* file, int line, const char
   }
   std::fprintf(stderr, "%s(%d): CHECK_EQ failed: %s == %s\n    left:  %s\n    right: %s\n",
                file, line, lhs_text, rhs_text, display(lhs).c_str(), display(rhs).c_str());
+  record_check_failure();
   return false;
 }
 
