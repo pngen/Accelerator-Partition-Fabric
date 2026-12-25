@@ -29,12 +29,6 @@ using NvmlReturn = int;
 
 constexpr NvmlReturn kNvmlSuccess = 0;
 constexpr NvmlReturn kNvmlErrorNotSupported = 3;
-constexpr NvmlReturn kNvmlErrorNotFound = 6;
-constexpr NvmlReturn kNvmlErrorInsufficientSize = 7;
-constexpr NvmlReturn kNvmlErrorDriverNotLoaded = 9;
-
-constexpr unsigned kNvmlMigDisabled = 0;
-constexpr unsigned kNvmlMigEnabled = 1;
 
 struct NvmlMemory {
   unsigned long long total;
@@ -137,7 +131,7 @@ struct NvmlBackend::Impl {
   template <class Fn>
   bool resolve(Fn& target, const char* name) {
 #if defined(_WIN32)
-    target = reinterpret_cast<Fn>(GetProcAddress(library, name));
+    target = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(library, name)));
 #else
     target = reinterpret_cast<Fn>(dlsym(library, name));
 #endif
@@ -350,9 +344,11 @@ Result<std::vector<BackendAccelerator>> NvmlBackend::discover() {
     unsigned int mig_current = 0;
     unsigned int mig_pending = 0;
     bool mig_queryable = false;
+    bool mig_unsupported = false;
     if (impl.mig_mode != nullptr) {
       const NvmlReturn queried = impl.mig_mode(handle, &mig_current, &mig_pending);
       mig_queryable = queried == kNvmlSuccess;
+      mig_unsupported = queried == kNvmlErrorNotSupported;
       probe += "device " + std::to_string(index) + " nvmlDeviceGetMigMode=" +
                (mig_queryable ? "supported" : impl.last_error(queried)) + "\n";
     } else {
@@ -368,7 +364,16 @@ Result<std::vector<BackendAccelerator>> NvmlBackend::discover() {
       }
     }
 
-    if (!mig_queryable) {
+    if (!mig_queryable && !mig_unsupported) {
+      // Nothing was determined: the query is missing or failed for another
+      // reason. That is unknown, not a statement about the device.
+      capability.support = PartitionSupportState::Unknown;
+      capability.mechanism = PartitionMechanism::None;
+      capability.max_partition_count = 0;
+      capability.unsupported_reason =
+          "the partition capability of this device could not be determined";
+      accelerator.unsupported_reason = capability.unsupported_reason;
+    } else if (mig_unsupported) {
       // The device positively reported that the MIG query is not supported, so
       // physical partitioning is UNSUPPORTED rather than unknown.
       capability.support = PartitionSupportState::Unsupported;
@@ -435,9 +440,17 @@ Result<BackendLayout> NvmlBackend::query_layout(std::string_view stable_key) {
         impl_->mig_device_handle != nullptr && impl_->max_mig_devices != nullptr) {
       unsigned int index = 0;
       NvmlDevice parent = nullptr;
-      const auto found = impl_->key_index.find(device.stable_key);
-      if (found != impl_->key_index.end() &&
-          impl_->device_handle(found->second, &parent) == kNvmlSuccess) {
+      unsigned int device_index = 0;
+      bool indexed = false;
+      {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        const auto found = impl_->key_index.find(device.stable_key);
+        if (found != impl_->key_index.end()) {
+          device_index = found->second;
+          indexed = true;
+        }
+      }
+      if (indexed && impl_->device_handle(device_index, &parent) == kNvmlSuccess) {
         unsigned int max_mig = 0;
         if (impl_->max_mig_devices(parent, &max_mig) == kNvmlSuccess) {
           for (; index < max_mig; ++index) {

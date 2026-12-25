@@ -59,7 +59,9 @@ Status PartitionRecord::validate() const {
     return failure(ErrorCode::InvalidArgument,
                    "partition does not bind an accelerator generation", id.str());
   }
-  if (!profile.valid()) {
+  // Hardware may report a partition without a profile the runtime knows. It is
+  // recorded as it was observed.
+  if (!profile.valid() && !externally_observed) {
     return failure(ErrorCode::InvalidArgument, "partition does not name a profile", id.str());
   }
   if (resources.empty()) {

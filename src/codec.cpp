@@ -1,5 +1,6 @@
 #include "apf/codec.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 namespace apf {
@@ -11,6 +12,24 @@ constexpr std::size_t kMaxBlobBytes = 1u << 20;
 bool is_continuation(std::uint8_t byte) noexcept { return (byte & 0xC0u) == 0x80u; }
 
 }  // namespace
+
+std::string bounded_text(std::string_view text, std::size_t max_len) {
+  std::string out(text.substr(0, max_len));
+  if (out.size() < text.size()) {
+    // Never cut through a character.
+    while (!out.empty() && is_continuation(static_cast<std::uint8_t>(text[out.size()]))) {
+      out.pop_back();
+    }
+  }
+  if (!is_valid_utf8(out)) {
+    for (char& ch : out) {
+      if (static_cast<std::uint8_t>(ch) >= 0x80u) {
+        ch = '?';
+      }
+    }
+  }
+  return out;
+}
 
 bool is_valid_utf8(std::string_view text) noexcept {
   std::size_t index = 0;
@@ -337,8 +356,18 @@ std::vector<PartitionProfileId> decode_profile_id_list(ByteReader& reader, std::
   });
 }
 
-void encode_string(ByteWriter& writer, const std::string& value, std::size_t max_len) {
-  writer.text(value, max_len);
+/// Identities and metadata: bounded like everywhere else by the configured
+/// metadata limit, and refused beyond it.
+void encode_string(ByteWriter& writer, const std::string& value) { writer.text(value); }
+
+std::string decode_string(ByteReader& reader) {
+  return reader.text(std::max(kSmall, reader.limits().max_metadata_bytes));
+}
+
+/// Free diagnostic text. It is cut to its bound: a long reason must never be
+/// the reason that a state cannot be saved or an answer cannot be sent.
+void encode_note(ByteWriter& writer, const std::string& value, std::size_t max_len = kSmall) {
+  writer.text(bounded_text(value, max_len), max_len);
 }
 
 }  // namespace
@@ -442,7 +471,7 @@ void encode(ByteWriter& writer, const EvidenceStamp& value) {
   encode_enum(writer, value.provenance);
   writer.u64(value.observed_at_ms);
   writer.u64(value.ttl_ms);
-  encode_string(writer, value.source, kSmall);
+  encode_string(writer, value.source);
   writer.boolean(value.observed);
 }
 
@@ -453,7 +482,7 @@ EvidenceStamp decode_evidence(ByteReader& reader) {
       decode_enum<EvidenceProvenance>(reader, 4, "evidence provenance");
   stamp.observed_at_ms = reader.u64();
   stamp.ttl_ms = reader.u64();
-  stamp.source = reader.text(kSmall);
+  stamp.source = decode_string(reader);
   stamp.observed = reader.boolean();
   return stamp;
 }
@@ -488,9 +517,9 @@ ProfileAlignment decode_profile_alignment(ByteReader& reader) {
 void encode(ByteWriter& writer, const PartitionProfile& value) {
   encode_id(writer, value.id);
   encode_id(writer, value.generation);
-  encode_string(writer, value.name, kSmall);
-  encode_string(writer, value.vendor_native, kSmall);
-  encode_string(writer, value.backend, kSmall);
+  encode_string(writer, value.name);
+  encode_string(writer, value.vendor_native);
+  encode_string(writer, value.backend);
   encode_enum(writer, value.mechanism);
   encode(writer, value.resources);
   writer.u32(value.compute_slice_count);
@@ -503,18 +532,18 @@ void encode(ByteWriter& writer, const PartitionProfile& value) {
   writer.boolean(value.live_repartitioning_supported);
   writer.u32(static_cast<std::uint32_t>(value.backend_requirements.size()));
   for (const std::string& requirement : value.backend_requirements) {
-    encode_string(writer, requirement, kSmall);
+    encode_string(writer, requirement);
   }
-  encode_string(writer, value.description, kSmall);
+  encode_string(writer, value.description);
 }
 
 PartitionProfile decode_profile(ByteReader& reader) {
   PartitionProfile profile;
   profile.id = decode_id<PartitionProfileId>(reader);
   profile.generation = decode_id<PartitionProfileGeneration>(reader);
-  profile.name = reader.text(kSmall);
-  profile.vendor_native = reader.text(kSmall);
-  profile.backend = reader.text(kSmall);
+  profile.name = decode_string(reader);
+  profile.vendor_native = decode_string(reader);
+  profile.backend = decode_string(reader);
   profile.mechanism =
       decode_enum<PartitionMechanism>(reader, static_cast<std::uint8_t>(PartitionMechanism::Count),
                                       "partition mechanism");
@@ -530,8 +559,8 @@ PartitionProfile decode_profile(ByteReader& reader) {
   profile.requires_full_device_reconfiguration = reader.boolean();
   profile.live_repartitioning_supported = reader.boolean();
   profile.backend_requirements =
-      reader.list<std::string>(64, 4, [](ByteReader& inner) { return inner.text(kSmall); });
-  profile.description = reader.text(kSmall);
+      reader.list<std::string>(64, 4, [](ByteReader& inner) { return decode_string(inner); });
+  profile.description = decode_string(reader);
   return profile;
 }
 
@@ -558,7 +587,7 @@ void encode(ByteWriter& writer, const PartitionCapability& value) {
   encode_id(writer, value.topology_generation);
   encode_enum(writer, value.support);
   encode_enum(writer, value.mechanism);
-  encode_string(writer, value.mechanism_name, kSmall);
+  encode_string(writer, value.mechanism_name);
   encode_string_list(writer, value.supported_profiles, 512);
   writer.u32(static_cast<std::uint32_t>(value.combination_rules.size()));
   for (const ProfileCombinationRule& rule : value.combination_rules) {
@@ -578,12 +607,12 @@ void encode(ByteWriter& writer, const PartitionCapability& value) {
   writer.u32(value.total_memory_slices);
   writer.u64(value.drain_estimate_ms);
   writer.u64(value.reconfiguration_estimate_ms);
-  encode_string(writer, value.backend_name, kSmall);
-  encode_string(writer, value.backend_version, kSmall);
-  encode_string(writer, value.driver_version, kSmall);
-  encode_string(writer, value.tooling_requirement, kSmall);
+  encode_string(writer, value.backend_name);
+  encode_string(writer, value.backend_version);
+  encode_string(writer, value.driver_version);
+  encode_string(writer, value.tooling_requirement);
   encode(writer, value.evidence);
-  encode_string(writer, value.unsupported_reason, kSmall);
+  encode_string(writer, value.unsupported_reason);
 }
 
 PartitionCapability decode_capability(ByteReader& reader) {
@@ -597,7 +626,7 @@ PartitionCapability decode_capability(ByteReader& reader) {
   capability.mechanism =
       decode_enum<PartitionMechanism>(reader, static_cast<std::uint8_t>(PartitionMechanism::Count),
                                       "partition mechanism");
-  capability.mechanism_name = reader.text(kSmall);
+  capability.mechanism_name = decode_string(reader);
   capability.supported_profiles = decode_profile_id_list(reader, 512);
   capability.combination_rules =
       reader.list<ProfileCombinationRule>(512, 4, [](ByteReader& inner) {
@@ -618,49 +647,49 @@ PartitionCapability decode_capability(ByteReader& reader) {
   capability.total_memory_slices = reader.u32();
   capability.drain_estimate_ms = reader.u64();
   capability.reconfiguration_estimate_ms = reader.u64();
-  capability.backend_name = reader.text(kSmall);
-  capability.backend_version = reader.text(kSmall);
-  capability.driver_version = reader.text(kSmall);
-  capability.tooling_requirement = reader.text(kSmall);
+  capability.backend_name = decode_string(reader);
+  capability.backend_version = decode_string(reader);
+  capability.driver_version = decode_string(reader);
+  capability.tooling_requirement = decode_string(reader);
   capability.evidence = decode_evidence(reader);
-  capability.unsupported_reason = reader.text(kSmall);
+  capability.unsupported_reason = decode_string(reader);
   return capability;
 }
 
 void encode(ByteWriter& writer, const DeviceIdentifiers& value) {
-  encode_string(writer, value.vendor, kSmall);
-  encode_string(writer, value.model, kSmall);
-  encode_string(writer, value.uuid, kSmall);
-  encode_string(writer, value.pci_bus_id, kSmall);
-  encode_string(writer, value.hardware_id, kSmall);
-  encode_string(writer, value.firmware_version, kSmall);
-  encode_string(writer, value.driver_version, kSmall);
-  encode_string(writer, value.serial, kSmall);
-  encode_string(writer, value.compute_capability, kSmall);
+  encode_string(writer, value.vendor);
+  encode_string(writer, value.model);
+  encode_string(writer, value.uuid);
+  encode_string(writer, value.pci_bus_id);
+  encode_string(writer, value.hardware_id);
+  encode_string(writer, value.firmware_version);
+  encode_string(writer, value.driver_version);
+  encode_string(writer, value.serial);
+  encode_string(writer, value.compute_capability);
 }
 
 DeviceIdentifiers decode_identifiers(ByteReader& reader) {
   DeviceIdentifiers identifiers;
-  identifiers.vendor = reader.text(kSmall);
-  identifiers.model = reader.text(kSmall);
-  identifiers.uuid = reader.text(kSmall);
-  identifiers.pci_bus_id = reader.text(kSmall);
-  identifiers.hardware_id = reader.text(kSmall);
-  identifiers.firmware_version = reader.text(kSmall);
-  identifiers.driver_version = reader.text(kSmall);
-  identifiers.serial = reader.text(kSmall);
-  identifiers.compute_capability = reader.text(kSmall);
+  identifiers.vendor = decode_string(reader);
+  identifiers.model = decode_string(reader);
+  identifiers.uuid = decode_string(reader);
+  identifiers.pci_bus_id = decode_string(reader);
+  identifiers.hardware_id = decode_string(reader);
+  identifiers.firmware_version = decode_string(reader);
+  identifiers.driver_version = decode_string(reader);
+  identifiers.serial = decode_string(reader);
+  identifiers.compute_capability = decode_string(reader);
   return identifiers;
 }
 
 void encode(ByteWriter& writer, const LocalityDomain& value) {
-  encode_string(writer, value.name, kSmall);
+  encode_string(writer, value.name);
   writer.i64(value.numa_node);
 }
 
 LocalityDomain decode_locality(ByteReader& reader) {
   LocalityDomain locality;
-  locality.name = reader.text(kSmall);
+  locality.name = decode_string(reader);
   locality.numa_node = static_cast<std::int32_t>(reader.i64());
   return locality;
 }
@@ -668,14 +697,14 @@ LocalityDomain decode_locality(ByteReader& reader) {
 void encode(ByteWriter& writer, const HealthEvidence& value) {
   encode_enum(writer, value.state);
   encode(writer, value.stamp);
-  encode_string(writer, value.source, kSmall);
+  encode_string(writer, value.source);
 }
 
 HealthEvidence decode_health(ByteReader& reader) {
   HealthEvidence health;
   health.state = decode_enum<HealthState>(reader, 5, "health state");
   health.stamp = decode_evidence(reader);
-  health.source = reader.text(kSmall);
+  health.source = decode_string(reader);
   return health;
 }
 
@@ -683,7 +712,7 @@ void encode(ByteWriter& writer, const AcceleratorRecord& value) {
   encode_id(writer, value.id);
   encode_id(writer, value.generation);
   writer.u64(value.boot_id.value());
-  encode_string(writer, value.backend, kSmall);
+  encode_string(writer, value.backend);
   encode(writer, value.identifiers);
   encode(writer, value.physical_totals);
   encode(writer, value.capability);
@@ -692,7 +721,7 @@ void encode(ByteWriter& writer, const AcceleratorRecord& value) {
   encode(writer, value.health);
   encode(writer, value.evidence);
   encode_enum(writer, value.provenance);
-  encode_string(writer, value.unsupported_reason, kSmall);
+  encode_string(writer, value.unsupported_reason);
   writer.u64(value.registered_at_ms);
   writer.u64(value.updated_at_ms);
 }
@@ -702,7 +731,7 @@ AcceleratorRecord decode_accelerator(ByteReader& reader) {
   record.id = decode_id<AcceleratorId>(reader);
   record.generation = decode_id<AcceleratorGeneration>(reader);
   record.boot_id = AcceleratorBootId::from_value(reader.u64());
-  record.backend = reader.text(kSmall);
+  record.backend = decode_string(reader);
   record.identifiers = decode_identifiers(reader);
   record.physical_totals = decode(reader);
   record.capability = decode_capability(reader);
@@ -711,37 +740,37 @@ AcceleratorRecord decode_accelerator(ByteReader& reader) {
   record.health = decode_health(reader);
   record.evidence = decode_evidence(reader);
   record.provenance = decode_enum<EvidenceProvenance>(reader, 4, "evidence provenance");
-  record.unsupported_reason = reader.text(kSmall);
+  record.unsupported_reason = decode_string(reader);
   record.registered_at_ms = reader.u64();
   record.updated_at_ms = reader.u64();
   return record;
 }
 
 void encode(ByteWriter& writer, const PartitionNativeIdentity& value) {
-  encode_string(writer, value.backend, kSmall);
-  encode_string(writer, value.native_id, kSmall);
-  encode_string(writer, value.parent_native_id, kSmall);
-  encode_string(writer, value.instance_uuid, kSmall);
+  encode_string(writer, value.backend);
+  encode_string(writer, value.native_id);
+  encode_string(writer, value.parent_native_id);
+  encode_string(writer, value.instance_uuid);
 }
 
 PartitionNativeIdentity decode_native_identity(ByteReader& reader) {
   PartitionNativeIdentity identity;
-  identity.backend = reader.text(kSmall);
-  identity.native_id = reader.text(kSmall);
-  identity.parent_native_id = reader.text(kSmall);
-  identity.instance_uuid = reader.text(kSmall);
+  identity.backend = decode_string(reader);
+  identity.native_id = decode_string(reader);
+  identity.parent_native_id = decode_string(reader);
+  identity.instance_uuid = decode_string(reader);
   return identity;
 }
 
 void encode(ByteWriter& writer, const IsolationDomain& value) {
-  encode_string(writer, value.name, kSmall);
+  encode_string(writer, value.name);
   encode(writer, value.guarantees);
   writer.boolean(value.backend_defined);
 }
 
 IsolationDomain decode_isolation_domain(ByteReader& reader) {
   IsolationDomain domain;
-  domain.name = reader.text(kSmall);
+  domain.name = decode_string(reader);
   domain.guarantees = decode_isolation(reader);
   domain.backend_defined = reader.boolean();
   return domain;
@@ -753,8 +782,8 @@ void encode(ByteWriter& writer, const DrainProgress& value) {
   writer.u32(value.total_assignments);
   writer.u64(value.started_at_ms);
   writer.u64(value.completed_at_ms);
-  encode_string(writer, value.blocked_reason, kSmall);
-  encode_string(writer, value.blocker, kSmall);
+  encode_note(writer, value.blocked_reason);
+  encode_note(writer, value.blocker);
 }
 
 DrainProgress decode_drain(ByteReader& reader) {
@@ -764,8 +793,8 @@ DrainProgress decode_drain(ByteReader& reader) {
   drain.total_assignments = reader.u32();
   drain.started_at_ms = reader.u64();
   drain.completed_at_ms = reader.u64();
-  drain.blocked_reason = reader.text(kSmall);
-  drain.blocker = reader.text(kSmall);
+  drain.blocked_reason = decode_string(reader);
+  drain.blocker = decode_string(reader);
   return drain;
 }
 
@@ -797,7 +826,7 @@ void encode(ByteWriter& writer, const PartitionRecord& value) {
   encode_enum(writer, value.provenance);
   writer.u64(value.created_at_ms);
   writer.u64(value.last_transition_at_ms);
-  encode_string(writer, value.last_transition_reason, kSmall);
+  encode_note(writer, value.last_transition_reason);
   writer.boolean(value.externally_observed);
 }
 
@@ -841,7 +870,7 @@ PartitionRecord decode_partition(ByteReader& reader) {
   record.provenance = decode_enum<EvidenceProvenance>(reader, 4, "evidence provenance");
   record.created_at_ms = reader.u64();
   record.last_transition_at_ms = reader.u64();
-  record.last_transition_reason = reader.text(kSmall);
+  record.last_transition_reason = decode_string(reader);
   record.externally_observed = reader.boolean();
   return record;
 }
@@ -866,8 +895,8 @@ void encode(ByteWriter& writer, const PartitionAssignment& value) {
   encode_id(writer, value.partition_generation);
   encode_id(writer, value.accelerator);
   encode_id(writer, value.accelerator_generation);
-  encode_string(writer, value.workload_id, kSmall);
-  encode_string(writer, value.tenant_id, kSmall);
+  encode_string(writer, value.workload_id);
+  encode_string(writer, value.tenant_id);
   encode(writer, value.isolation);
   encode_id(writer, value.policy_generation);
   encode_id(writer, value.coordinator_epoch);
@@ -884,8 +913,8 @@ PartitionAssignment decode_assignment(ByteReader& reader) {
   assignment.partition_generation = decode_id<PartitionGeneration>(reader);
   assignment.accelerator = decode_id<AcceleratorId>(reader);
   assignment.accelerator_generation = decode_id<AcceleratorGeneration>(reader);
-  assignment.workload_id = reader.text(kSmall);
-  assignment.tenant_id = reader.text(kSmall);
+  assignment.workload_id = decode_string(reader);
+  assignment.tenant_id = decode_string(reader);
   assignment.isolation = decode_isolation_requirement(reader);
   assignment.policy_generation = decode_id<PolicyGeneration>(reader);
   assignment.coordinator_epoch = decode_id<CoordinatorEpoch>(reader);
@@ -935,7 +964,7 @@ CapacityLedger decode_ledger(ByteReader& reader) {
 
 void encode(ByteWriter& writer, const PlanningPolicy& value) {
   encode_id(writer, value.generation);
-  encode_string(writer, value.name, kSmall);
+  encode_string(writer, value.name);
   writer.i64(value.weights.fragmentation);
   writer.i64(value.weights.capacity_waste);
   writer.i64(value.weights.destructive_reconfiguration);
@@ -969,7 +998,7 @@ void encode(ByteWriter& writer, const PlanningPolicy& value) {
 PlanningPolicy decode_policy(ByteReader& reader) {
   PlanningPolicy policy;
   policy.generation = decode_id<PolicyGeneration>(reader);
-  policy.name = reader.text(kSmall);
+  policy.name = decode_string(reader);
   policy.weights.fragmentation = reader.i64();
   policy.weights.capacity_waste = reader.i64();
   policy.weights.destructive_reconfiguration = reader.i64();
@@ -1032,7 +1061,7 @@ void encode(ByteWriter& writer, const PartitionReservation& value) {
   writer.u64(value.updated_at_ms);
   writer.u64(value.expires_at_ms);
   writer.u32(value.rollback_count);
-  encode_string(writer, value.reason, kSmall);
+  encode_note(writer, value.reason);
 }
 
 PartitionReservation decode_reservation(ByteReader& reader) {
@@ -1066,7 +1095,7 @@ PartitionReservation decode_reservation(ByteReader& reader) {
   reservation.updated_at_ms = reader.u64();
   reservation.expires_at_ms = reader.u64();
   reservation.rollback_count = reader.u32();
-  reservation.reason = reader.text(kSmall);
+  reservation.reason = decode_string(reader);
   return reservation;
 }
 
@@ -1075,7 +1104,7 @@ void encode(ByteWriter& writer, const PlannedPartition& value) {
   encode_id(writer, value.profile_generation);
   encode(writer, value.resources);
   writer.u32(value.ordinal);
-  encode_string(writer, value.vendor_native_profile, kSmall);
+  encode_string(writer, value.vendor_native_profile);
 }
 
 PlannedPartition decode_planned_partition(ByteReader& reader) {
@@ -1084,15 +1113,15 @@ PlannedPartition decode_planned_partition(ByteReader& reader) {
   planned.profile_generation = decode_id<PartitionProfileGeneration>(reader);
   planned.resources = decode(reader);
   planned.ordinal = reader.u32();
-  planned.vendor_native_profile = reader.text(kSmall);
+  planned.vendor_native_profile = decode_string(reader);
   return planned;
 }
 
 void encode(ByteWriter& writer, const DeviceSelector& value) {
-  encode_string(writer, value.backend, kSmall);
-  encode_string(writer, value.vendor, kSmall);
-  encode_string(writer, value.device_family, kSmall);
-  encode_string(writer, value.locality_domain, kSmall);
+  encode_string(writer, value.backend);
+  encode_string(writer, value.vendor);
+  encode_string(writer, value.device_family);
+  encode_string(writer, value.locality_domain);
   writer.u32(static_cast<std::uint32_t>(value.allowed.size()));
   for (const AcceleratorId id : value.allowed) {
     writer.u64(id.value());
@@ -1105,10 +1134,10 @@ void encode(ByteWriter& writer, const DeviceSelector& value) {
 
 DeviceSelector decode_device_selector(ByteReader& reader) {
   DeviceSelector selector;
-  selector.backend = reader.text(kSmall);
-  selector.vendor = reader.text(kSmall);
-  selector.device_family = reader.text(kSmall);
-  selector.locality_domain = reader.text(kSmall);
+  selector.backend = decode_string(reader);
+  selector.vendor = decode_string(reader);
+  selector.device_family = decode_string(reader);
+  selector.locality_domain = decode_string(reader);
   selector.allowed = reader.list<AcceleratorId>(64, 8, [](ByteReader& inner) {
     return AcceleratorId::from_value(inner.u64());
   });
@@ -1129,11 +1158,11 @@ void encode(ByteWriter& writer, const PartitionRequest& value) {
   writer.boolean(value.allow_degraded_device);
   writer.boolean(value.allow_shared_device);
   encode(writer, value.selector);
-  encode_string(writer, value.policy_class, kSmall);
+  encode_string(writer, value.policy_class);
   writer.u64(value.max_evidence_age_ms);
-  encode_string(writer, value.requester, kSmall);
+  encode_string(writer, value.requester);
   writer.boolean(value.all_or_nothing);
-  encode_string(writer, value.request_tag, kSmall);
+  encode_string(writer, value.request_tag);
 }
 
 PartitionRequest decode_request(ByteReader& reader) {
@@ -1148,11 +1177,11 @@ PartitionRequest decode_request(ByteReader& reader) {
   request.allow_degraded_device = reader.boolean();
   request.allow_shared_device = reader.boolean();
   request.selector = decode_device_selector(reader);
-  request.policy_class = reader.text(kSmall);
+  request.policy_class = decode_string(reader);
   request.max_evidence_age_ms = reader.u64();
-  request.requester = reader.text(kSmall);
+  request.requester = decode_string(reader);
   request.all_or_nothing = reader.boolean();
-  request.request_tag = reader.text(kSmall);
+  request.request_tag = decode_string(reader);
   return request;
 }
 
@@ -1168,7 +1197,7 @@ void encode(ByteWriter& writer, const PlanStep& value) {
   writer.boolean(value.destructive);
   writer.boolean(value.requires_reset);
   writer.u64(value.estimated_duration_ms);
-  encode_string(writer, value.detail, kSmall);
+  encode_note(writer, value.detail);
 }
 
 PlanStep decode_plan_step(ByteReader& reader) {
@@ -1185,13 +1214,13 @@ PlanStep decode_plan_step(ByteReader& reader) {
   step.destructive = reader.boolean();
   step.requires_reset = reader.boolean();
   step.estimated_duration_ms = reader.u64();
-  step.detail = reader.text(kSmall);
+  step.detail = decode_string(reader);
   return step;
 }
 
 void encode(ByteWriter& writer, const PlanScoreTerm& value) {
   encode_enum(writer, value.code);
-  encode_string(writer, value.subject, kSmall);
+  encode_note(writer, value.subject);
   writer.i64(value.weight);
   writer.i64(value.raw);
   writer.i64(value.contribution);
@@ -1201,7 +1230,7 @@ PlanScoreTerm decode_plan_score_term(ByteReader& reader) {
   PlanScoreTerm term;
   term.code = decode_enum<ExplanationCode>(
       reader, static_cast<std::uint8_t>(ExplanationCode::Count), "explanation code");
-  term.subject = reader.text(kSmall);
+  term.subject = decode_string(reader);
   term.weight = reader.i64();
   term.raw = reader.i64();
   term.contribution = reader.i64();
@@ -1221,8 +1250,8 @@ void encode(ByteWriter& writer, const CandidateEvaluation& value) {
   writer.u32(static_cast<std::uint32_t>(value.explanation.factors().size()));
   for (const ExplanationFactor& factor : value.explanation.factors()) {
     encode_enum(writer, factor.code);
-    encode_string(writer, factor.subject, kSmall);
-    encode_string(writer, factor.detail, kLarge);
+    encode_note(writer, factor.subject);
+    encode_note(writer, factor.detail, kLarge);
     writer.i64(factor.magnitude);
   }
 }
@@ -1247,7 +1276,7 @@ CandidateEvaluation decode_candidate(ByteReader& reader) {
     ExplanationFactor factor;
     factor.code = decode_enum<ExplanationCode>(
         reader, static_cast<std::uint8_t>(ExplanationCode::Count), "explanation code");
-    factor.subject = reader.text(kSmall);
+    factor.subject = decode_string(reader);
     factor.detail = reader.text(kLarge);
     factor.magnitude = reader.i64();
     candidate.explanation.add(factor);
@@ -1279,8 +1308,8 @@ void encode(ByteWriter& writer, const PartitionAttempt& value) {
   writer.u64(value.registered_at_ms);
   writer.u64(value.dispatched_at_ms);
   writer.u64(value.settled_at_ms);
-  encode_string(writer, value.detail, kSmall);
-  encode_string(writer, value.observed_native_layout_digest, kSmall);
+  encode_note(writer, value.detail);
+  encode_note(writer, value.observed_native_layout_digest);
 }
 
 PartitionAttempt decode_attempt(ByteReader& reader) {
@@ -1307,23 +1336,23 @@ PartitionAttempt decode_attempt(ByteReader& reader) {
   attempt.registered_at_ms = reader.u64();
   attempt.dispatched_at_ms = reader.u64();
   attempt.settled_at_ms = reader.u64();
-  attempt.detail = reader.text(kSmall);
-  attempt.observed_native_layout_digest = reader.text(kSmall);
+  attempt.detail = decode_string(reader);
+  attempt.observed_native_layout_digest = decode_string(reader);
   return attempt;
 }
 
 void encode(ByteWriter& writer, const WorkerRecord& value) {
   encode_id(writer, value.id);
   writer.u64(value.boot.value());
-  encode_string(writer, value.endpoint, kSmall);
-  encode_string(writer, value.backend, kSmall);
+  encode_note(writer, value.endpoint);
+  encode_string(writer, value.backend);
   writer.boolean(value.alive);
   writer.boolean(value.fenced);
   writer.u32(value.device_count);
   writer.u64(value.registered_at_ms);
   writer.u64(value.last_seen_ms);
   writer.u64(value.fenced_at_ms);
-  encode_string(writer, value.fence_reason, kSmall);
+  encode_note(writer, value.fence_reason);
   encode_id(writer, value.coordinator_epoch);
 }
 
@@ -1331,45 +1360,45 @@ WorkerRecord decode_worker(ByteReader& reader) {
   WorkerRecord worker;
   worker.id = decode_id<WorkerId>(reader);
   worker.boot = WorkerBootId::from_value(reader.u64());
-  worker.endpoint = reader.text(kSmall);
-  worker.backend = reader.text(kSmall);
+  worker.endpoint = decode_string(reader);
+  worker.backend = decode_string(reader);
   worker.alive = reader.boolean();
   worker.fenced = reader.boolean();
   worker.device_count = reader.u32();
   worker.registered_at_ms = reader.u64();
   worker.last_seen_ms = reader.u64();
   worker.fenced_at_ms = reader.u64();
-  worker.fence_reason = reader.text(kSmall);
+  worker.fence_reason = decode_string(reader);
   worker.coordinator_epoch = decode_id<CoordinatorEpoch>(reader);
   return worker;
 }
 
 void encode(ByteWriter& writer, const BackendNativePartition& value) {
-  encode_string(writer, value.native_id, kSmall);
-  encode_string(writer, value.instance_uuid, kSmall);
-  encode_string(writer, value.vendor_native_profile, kSmall);
+  encode_string(writer, value.native_id);
+  encode_string(writer, value.instance_uuid);
+  encode_string(writer, value.vendor_native_profile);
   encode_id(writer, value.profile);
   encode(writer, value.resources);
-  encode_string(writer, value.isolation_domain, kSmall);
+  encode_string(writer, value.isolation_domain);
   encode(writer, value.isolation);
   writer.boolean(value.live);
 }
 
 BackendNativePartition decode_native_partition(ByteReader& reader) {
   BackendNativePartition partition;
-  partition.native_id = reader.text(kSmall);
-  partition.instance_uuid = reader.text(kSmall);
-  partition.vendor_native_profile = reader.text(kSmall);
+  partition.native_id = decode_string(reader);
+  partition.instance_uuid = decode_string(reader);
+  partition.vendor_native_profile = decode_string(reader);
   partition.profile = decode_id<PartitionProfileId>(reader);
   partition.resources = decode(reader);
-  partition.isolation_domain = reader.text(kSmall);
+  partition.isolation_domain = decode_string(reader);
   partition.isolation = decode_isolation(reader);
   partition.live = reader.boolean();
   return partition;
 }
 
 void encode(ByteWriter& writer, const BackendLayout& value) {
-  encode_string(writer, value.stable_key, kSmall);
+  encode_string(writer, value.stable_key);
   writer.boolean(value.device_present);
   writer.u64(value.boot_id.value());
   encode(writer, value.physical_totals);
@@ -1378,12 +1407,12 @@ void encode(ByteWriter& writer, const BackendLayout& value) {
     encode(writer, partition);
   }
   encode(writer, value.evidence);
-  encode_string(writer, value.detail, kSmall);
+  encode_note(writer, value.detail);
 }
 
 BackendLayout decode_layout(ByteReader& reader) {
   BackendLayout layout;
-  layout.stable_key = reader.text(kSmall);
+  layout.stable_key = decode_string(reader);
   layout.device_present = reader.boolean();
   layout.boot_id = AcceleratorBootId::from_value(reader.u64());
   layout.physical_totals = decode(reader);
@@ -1391,13 +1420,13 @@ BackendLayout decode_layout(ByteReader& reader) {
     return decode_native_partition(inner);
   });
   layout.evidence = decode_evidence(reader);
-  layout.detail = reader.text(kSmall);
+  layout.detail = decode_string(reader);
   return layout;
 }
 
 void encode(ByteWriter& writer, const BackendAccelerator& value) {
-  encode_string(writer, value.stable_key, kSmall);
-  encode_string(writer, value.backend, kSmall);
+  encode_string(writer, value.stable_key);
+  encode_string(writer, value.backend);
   encode(writer, value.identifiers);
   encode(writer, value.physical_totals);
   encode(writer, value.capability);
@@ -1409,13 +1438,13 @@ void encode(ByteWriter& writer, const BackendAccelerator& value) {
   encode(writer, value.locality);
   encode(writer, value.evidence);
   encode_enum(writer, value.provenance);
-  encode_string(writer, value.unsupported_reason, kSmall);
+  encode_string(writer, value.unsupported_reason);
 }
 
 BackendAccelerator decode_backend_accelerator(ByteReader& reader) {
   BackendAccelerator accelerator;
-  accelerator.stable_key = reader.text(kSmall);
-  accelerator.backend = reader.text(kSmall);
+  accelerator.stable_key = decode_string(reader);
+  accelerator.backend = decode_string(reader);
   accelerator.identifiers = decode_identifiers(reader);
   accelerator.physical_totals = decode(reader);
   accelerator.capability = decode_capability(reader);
@@ -1426,30 +1455,30 @@ BackendAccelerator decode_backend_accelerator(ByteReader& reader) {
   accelerator.locality = decode_locality(reader);
   accelerator.evidence = decode_evidence(reader);
   accelerator.provenance = decode_enum<EvidenceProvenance>(reader, 4, "evidence provenance");
-  accelerator.unsupported_reason = reader.text(kSmall);
+  accelerator.unsupported_reason = decode_string(reader);
   return accelerator;
 }
 
 void encode(ByteWriter& writer, const NativePartitionSpec& value) {
-  encode_string(writer, value.vendor_native_profile, kSmall);
+  encode_string(writer, value.vendor_native_profile);
   encode_id(writer, value.profile);
   encode(writer, value.resources);
-  encode_string(writer, value.existing_native_id, kSmall);
+  encode_string(writer, value.existing_native_id);
   encode_id(writer, value.logical_partition);
 }
 
 NativePartitionSpec decode_native_spec(ByteReader& reader) {
   NativePartitionSpec spec;
-  spec.vendor_native_profile = reader.text(kSmall);
+  spec.vendor_native_profile = decode_string(reader);
   spec.profile = decode_id<PartitionProfileId>(reader);
   spec.resources = decode(reader);
-  spec.existing_native_id = reader.text(kSmall);
+  spec.existing_native_id = decode_string(reader);
   spec.logical_partition = decode_id<PartitionId>(reader);
   return spec;
 }
 
 void encode(ByteWriter& writer, const PartitionMutationRequest& value) {
-  encode_string(writer, value.stable_key, kSmall);
+  encode_string(writer, value.stable_key);
   writer.u64(value.expected_boot.value());
   encode_id(writer, value.expected_accelerator_generation);
   encode_id(writer, value.expected_capability_generation);
@@ -1466,13 +1495,13 @@ void encode(ByteWriter& writer, const PartitionMutationRequest& value) {
   }
   writer.u32(static_cast<std::uint32_t>(value.remove_native_ids.size()));
   for (const std::string& native_id : value.remove_native_ids) {
-    encode_string(writer, native_id, kSmall);
+    encode_string(writer, native_id);
   }
 }
 
 PartitionMutationRequest decode_mutation_request(ByteReader& reader) {
   PartitionMutationRequest request;
-  request.stable_key = reader.text(kSmall);
+  request.stable_key = decode_string(reader);
   request.expected_boot = AcceleratorBootId::from_value(reader.u64());
   request.expected_accelerator_generation = decode_id<AcceleratorGeneration>(reader);
   request.expected_capability_generation = decode_id<CapabilityGeneration>(reader);
@@ -1487,7 +1516,7 @@ PartitionMutationRequest decode_mutation_request(ByteReader& reader) {
     return decode_native_spec(inner);
   });
   request.remove_native_ids = reader.list<std::string>(256, 4, [](ByteReader& inner) {
-    return inner.text(kSmall);
+    return decode_string(inner);
   });
   return request;
 }
@@ -1497,9 +1526,9 @@ void encode(ByteWriter& writer, const BackendMutationResult& value) {
   writer.boolean(value.ambiguous);
   writer.u32(static_cast<std::uint32_t>(value.created_native_ids.size()));
   for (const std::string& native_id : value.created_native_ids) {
-    encode_string(writer, native_id, kSmall);
+    encode_string(writer, native_id);
   }
-  encode_string(writer, value.detail, kSmall);
+  encode_note(writer, value.detail);
   encode(writer, value.observed_layout);
 }
 
@@ -1508,9 +1537,9 @@ BackendMutationResult decode_mutation_result(ByteReader& reader) {
   result.accepted = reader.boolean();
   result.ambiguous = reader.boolean();
   result.created_native_ids = reader.list<std::string>(256, 4, [](ByteReader& inner) {
-    return inner.text(kSmall);
+    return decode_string(inner);
   });
-  result.detail = reader.text(kSmall);
+  result.detail = decode_string(reader);
   result.observed_layout = decode_layout(reader);
   return result;
 }

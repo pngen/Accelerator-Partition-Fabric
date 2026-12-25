@@ -140,6 +140,19 @@ if(WIN32)
 endif()
 target_compile_features(apf PUBLIC cxx_std_20)
 
+# Windows finds a DLL only next to the program that loads it, and the programs
+# are built into several directories.
+if(WIN32 AND APF_BUILD_SHARED)
+  add_custom_target(apf_runtime ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/examples"
+            "${CMAKE_BINARY_DIR}/tests" "${CMAKE_BINARY_DIR}/bench"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:apf>" "${CMAKE_BINARY_DIR}/examples"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:apf>" "${CMAKE_BINARY_DIR}/tests"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:apf>" "${CMAKE_BINARY_DIR}/bench"
+    VERBATIM)
+  add_dependencies(apf_runtime apf)
+endif()
+
 set_target_properties(apf PROPERTIES
   # The installed target is SummonSoftwareLabs::AcceleratorPartitionFabric: the
   # in-tree target name and the exported name must not drift apart.
@@ -147,7 +160,10 @@ set_target_properties(apf PROPERTIES
   OUTPUT_NAME AcceleratorPartitionFabric
   VERSION ${PROJECT_VERSION}
   SOVERSION ${PROJECT_VERSION_MAJOR}
-  CXX_VISIBILITY_PRESET hidden)
+  # The headers carry no export annotations, so a shared library exports its
+  # symbols as a whole and is placed next to the programs that load it.
+  WINDOWS_EXPORT_ALL_SYMBOLS ON
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 # ---------------------------------------------------------------------------
 # Warnings: strict, cause-fixing, never globally suppressed

@@ -109,7 +109,7 @@ std::string PlanStep::describe() const {
 
 const CandidateEvaluation* PartitionPlan::chosen() const noexcept {
   for (const CandidateEvaluation& candidate : candidates) {
-    if (candidate.eligible && candidate.outcome == outcome) {
+    if (candidate.eligible && candidate.accelerator == binding.accelerator) {
       return &candidate;
     }
   }

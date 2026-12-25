@@ -1,5 +1,7 @@
 #include "apf/accelerator.hpp"
 
+#include "apf/codec.hpp"
+
 namespace apf {
 
 Status AcceleratorRecord::validate(const Limits& limits) const {
@@ -33,6 +35,17 @@ Status AcceleratorRecord::validate(const Limits& limits) const {
   }
   if (unsupported_reason.size() > limits.max_metadata_bytes) {
     return failure(ErrorCode::LimitExceeded, "unsupported reason is too long", id.str());
+  }
+  // Text that cannot be encoded would make every later save fail.
+  for (const std::string* text :
+       {&backend, &identifiers.vendor, &identifiers.model, &identifiers.uuid,
+        &identifiers.pci_bus_id, &identifiers.hardware_id, &identifiers.firmware_version,
+        &identifiers.driver_version, &identifiers.serial, &identifiers.compute_capability,
+        &locality.name, &unsupported_reason}) {
+    if (!is_valid_utf8(*text)) {
+      return failure(ErrorCode::InvalidArgument, "accelerator metadata is not valid UTF-8",
+                     id.str());
+    }
   }
   if (capability.accelerator.valid() && capability.accelerator != id) {
     return failure(ErrorCode::InvalidArgument,

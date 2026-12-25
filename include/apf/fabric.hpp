@@ -222,6 +222,16 @@ class PartitionFabric {
   /// Reconciliation against an observation obtained elsewhere (for example from
   /// a worker process) addressed by the backend key.
   Result<ReconciliationReport> reconcile_with_backend_key(const BackendLayout& observed);
+  /// How often the physical layout of a device may have changed through this
+  /// runtime. Read it before asking a device for its layout and hand it to
+  /// reconcile_since together with the answer.
+  std::uint64_t layout_sequence(const AcceleratorId& accelerator) const;
+  /// Reconciles only when no mutation was registered or settled since the
+  /// sequence was read; otherwise the observation may be older than the state
+  /// and StaleEvidence asks the caller to observe again.
+  Result<ReconciliationReport> reconcile_since(const AcceleratorId& accelerator,
+                                               const BackendLayout& observed,
+                                               std::uint64_t sequence);
   /// Resolves a backend key to the accelerator identity that governs it.
   Result<AcceleratorId> accelerator_for_key(std::string_view stable_key) const;
 

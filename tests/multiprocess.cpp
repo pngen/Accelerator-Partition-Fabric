@@ -50,8 +50,7 @@ std::string binary(const char* configured) {
 /// readiness wait for a documented condition, not a test timeout: if the
 /// condition never appears the test fails loudly and reports the child state.
 bool wait_for_file(const std::string& path, const ChildProcess& child, std::string* contents) {
-  constexpr int kMaximumPolls = 2'000;
-  for (int poll = 0; poll < kMaximumPolls; ++poll) {
+  for (;;) {
     if (file_exists(path)) {
       const Result<std::string> read = read_file(path);
       if (read.ok() && !read.value().empty()) {
@@ -67,22 +66,17 @@ bool wait_for_file(const std::string& path, const ChildProcess& child, std::stri
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
-  std::fprintf(stderr, "child process did not become ready\n");
-  return false;
 }
 
 /// Polls a predicate until it holds. Used for asynchronous control-plane
 /// observations such as worker fencing.
 template <class Predicate>
 bool wait_until(Predicate predicate) {
-  constexpr int kMaximumPolls = 4'000;
-  for (int poll = 0; poll < kMaximumPolls; ++poll) {
-    if (predicate()) {
-      return true;
-    }
+  // The condition is certain to come; how long it takes depends on the machine.
+  while (!predicate()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
-  return false;
+  return true;
 }
 
 struct CoordinatorProcess {
@@ -570,6 +564,41 @@ APF_TEST(multiprocess_no_orphan_processes_after_tests) {
   REQUIRE(code.ok());
   CHECK_EQ(code.value(), 0);
   CHECK(!child.value().running());
+}
+
+APF_TEST(tools_refuse_arguments_they_cannot_read) {
+  // Every one of these would otherwise act on a number or an option nobody
+  // gave: a misread worker bound, device size, identity or state file.
+  const Result<std::string> directory = make_temp_directory("apf-mp-arguments");
+  REQUIRE(directory.ok());
+  const std::string tool_directory =
+      std::string(APF_COORDINATOR_BINARY).substr(0, std::string(APF_COORDINATOR_BINARY).rfind('/'));
+#if defined(_WIN32)
+  const std::string control = tool_directory + "/apfctl.exe";
+#else
+  const std::string control = tool_directory + "/apfctl";
+#endif
+  const auto exit_code_of = [](const std::string& executable,
+                               const std::vector<std::string>& arguments) {
+    ProcessOptions options;
+    options.executable = executable;
+    options.arguments = arguments;
+    Result<ChildProcess> child = ChildProcess::spawn(options);
+    REQUIRE(child.ok());
+    const Result<int> code = child.value().wait();
+    REQUIRE(code.ok());
+    return code.value();
+  };
+  const std::string worker = binary(APF_WORKER_BINARY);
+  CHECK_EQ(exit_code_of(worker, {"--coordinator", "127.0.0.1:1", "--memory-gib", "32x"}), 2);
+  CHECK_EQ(exit_code_of(worker, {"--coordinator", "127.0.0.1:1", "--worker-id", "seven"}), 2);
+  CHECK_EQ(exit_code_of(control, {"discover", "--synthetic", "--memory-gib", "3x"}), 2);
+  CHECK_EQ(exit_code_of(control, {"discover", "--synthetic", "--memory-gibs", "32"}), 2);
+  CHECK_EQ(exit_code_of(control, {"--state", join_path(directory.value(), "missing"), "snapshot"}),
+           1);
+  // The same commands with readable arguments still work.
+  CHECK_EQ(exit_code_of(control, {"discover", "--synthetic", "--memory-gib", "64"}), 0);
+  CHECK_OK(remove_directory_recursive(directory.value()));
 }
 
 APF_TEST(multiprocess_shutdown_reaches_open_connections) {

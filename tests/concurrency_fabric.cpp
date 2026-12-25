@@ -30,9 +30,12 @@ APF_TEST(concurrency_only_one_reservation_wins_the_last_slot) {
   REQUIRE(fixture != nullptr);
   // Six single-slice partitions consume six of the seven compute slices, so
   // exactly one racing request can win the remaining slice.
-  const Result<MutationOutcome> preload = fixture->create("synthetic-1g", 6);
-  REQUIRE(preload.ok());
-  CHECK(preload.value().committed);
+  // One plan of the default policy schedules at most four mutations.
+  for (const std::uint32_t count : {4u, 2u}) {
+    const Result<MutationOutcome> preload = fixture->create("synthetic-1g", count);
+    REQUIRE(preload.ok());
+    CHECK(preload.value().committed);
+  }
 
   std::vector<PartitionReservationId> winners;
   std::vector<ErrorCode> losers;
@@ -169,8 +172,14 @@ APF_TEST(concurrency_snapshots_race_mutation) {
   std::atomic<bool> stop{false};
   std::atomic<int> inconsistent{0};
   std::atomic<int> snapshots{0};
+  std::atomic<int> reading{0};
   run_threads(5, [&](std::size_t index) {
     if (index == 4) {
+      // The mutations begin once every reader is under way. On a busy machine
+      // they would otherwise be over before the first snapshot was taken.
+      while (reading.load() < 4) {
+        std::this_thread::yield();
+      }
       for (int repeat = 0; repeat < 20; ++repeat) {
         const Result<MutationOutcome> outcome = fixture->create("synthetic-1g", 1);
         (void)outcome;
@@ -181,9 +190,14 @@ APF_TEST(concurrency_snapshots_race_mutation) {
       stop.store(true);
       return;
     }
+    bool counted = false;
     while (!stop.load()) {
       const std::shared_ptr<const FabricSnapshot> snapshot = fixture->fabric->snapshot();
       ++snapshots;
+      if (!counted) {
+        ++reading;
+        counted = true;
+      }
       for (const AcceleratorView& view : snapshot->accelerators) {
         const Status closed = view.ledger.validate();
         if (!closed.ok()) {

@@ -9,11 +9,13 @@
 #if defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <netdb.h>
 #include <cerrno>
@@ -156,6 +158,9 @@ void TcpSocket::shutdown_both() noexcept {
   }
 #if defined(_WIN32)
   shutdown(to_socket(handle), SD_BOTH);
+  // Unlike POSIX, Windows leaves a call that is already waiting on the socket
+  // waiting; later calls fail because of the shutdown above.
+  (void)CancelIoEx(reinterpret_cast<HANDLE>(handle), nullptr);
 #else
   shutdown(to_socket(handle), SHUT_RDWR);
 #endif
@@ -175,6 +180,23 @@ void TcpSocket::set_nodelay(bool enabled) noexcept {
 #endif
 }
 
+void TcpSocket::set_send_timeout(std::uint32_t milliseconds) noexcept {
+  const std::uintptr_t handle = handle_.load();
+  if (handle == kInvalidSocket) {
+    return;
+  }
+#if defined(_WIN32)
+  const DWORD value = milliseconds;
+  (void)setsockopt(to_socket(handle), SOL_SOCKET, SO_SNDTIMEO,
+                   reinterpret_cast<const char*>(&value), sizeof(value));
+#else
+  timeval value{};
+  value.tv_sec = static_cast<time_t>(milliseconds / 1000u);
+  value.tv_usec = static_cast<suseconds_t>((milliseconds % 1000u) * 1000u);
+  (void)setsockopt(to_socket(handle), SOL_SOCKET, SO_SNDTIMEO, &value, sizeof(value));
+#endif
+}
+
 Status TcpSocket::send_all(const std::uint8_t* data, std::size_t size) {
   if (handle_.load() == kInvalidSocket) {
     return failure(ErrorCode::Closed, "socket is not connected");
@@ -189,6 +211,9 @@ Status TcpSocket::send_all(const std::uint8_t* data, std::size_t size) {
 #else
     const ssize_t written = ::send(to_socket(handle_.load()), data + sent, static_cast<std::size_t>(chunk),
                                    MSG_NOSIGNAL);
+    if (written < 0 && errno == EINTR) {
+      continue;
+    }
 #endif
     if (written <= 0) {
       return last_socket_error("socket send failed").error();
@@ -208,7 +233,10 @@ Result<std::size_t> TcpSocket::recv_some(std::uint8_t* data, std::size_t size) {
   const int received =
       ::recv(to_socket(handle), reinterpret_cast<char*>(data), chunk, 0);
 #else
-  const ssize_t received = ::recv(to_socket(handle), data, static_cast<std::size_t>(chunk), 0);
+  ssize_t received = 0;
+  do {
+    received = ::recv(to_socket(handle), data, static_cast<std::size_t>(chunk), 0);
+  } while (received < 0 && errno == EINTR);
 #endif
   if (received == 0) {
     return static_cast<std::size_t>(0);
@@ -285,14 +313,20 @@ Result<TcpListener> TcpListener::bind(const Endpoint& endpoint, int backlog) {
     return make_error(ErrorCode::DeviceUnavailable, "could not create the listening socket");
   }
 #endif
-  const int reuse = 1;
+  const int enabled = 1;
 #if defined(_WIN32)
-  (void)setsockopt(handle, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse),
-                   sizeof(reuse));
+  // SO_REUSEADDR would let a second process take over the port of a running
+  // coordinator on Windows; exclusive use refuses it.
+  const bool configured =
+      setsockopt(handle, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&enabled),
+                 sizeof(enabled)) == 0;
+  const bool bound = configured && ::bind(handle, results->ai_addr,
+                                          static_cast<int>(results->ai_addrlen)) == 0;
 #else
-  (void)setsockopt(handle, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+  (void)setsockopt(handle, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled));
+  const bool bound = ::bind(handle, results->ai_addr, results->ai_addrlen) == 0;
 #endif
-  if (::bind(handle, results->ai_addr, static_cast<int>(results->ai_addrlen)) != 0) {
+  if (!bound) {
 #if defined(_WIN32)
     closesocket(handle);
 #else
@@ -323,9 +357,10 @@ Result<TcpListener> TcpListener::bind(const Endpoint& endpoint, int backlog) {
 #else
     socklen_t length = sizeof(address);
 #endif
-    if (getsockname(handle, reinterpret_cast<sockaddr*>(&address), &length) == 0) {
-      listener.endpoint_.port = ntohs(address.sin_port);
+    if (getsockname(handle, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
+      return make_error(ErrorCode::DeviceUnavailable, "could not read the bound endpoint");
     }
+    listener.endpoint_.port = ntohs(address.sin_port);
   }
   if (listener.endpoint_.host.empty()) {
     listener.endpoint_.host = "127.0.0.1";
@@ -345,7 +380,10 @@ Result<TcpSocket> TcpListener::accept() {
   }
   TcpSocket socket(static_cast<std::uintptr_t>(accepted));
 #else
-  const int accepted = ::accept(to_socket(handle), nullptr, nullptr);
+  int accepted = -1;
+  do {
+    accepted = ::accept(to_socket(handle), nullptr, nullptr);
+  } while (accepted < 0 && errno == EINTR);
   if (accepted < 0) {
     return make_error(ErrorCode::Closed, "accept failed", std::strerror(errno));
   }
@@ -363,6 +401,8 @@ void TcpListener::close() noexcept {
 #if defined(_WIN32)
   closesocket(to_socket(handle));
 #else
+  // Closing alone does not wake a thread that waits in accept.
+  (void)shutdown(to_socket(handle), SHUT_RDWR);
   ::close(to_socket(handle));
 #endif
   (void)shutdown_network();

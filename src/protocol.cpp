@@ -2,6 +2,7 @@
 
 #include "apf/codec.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 namespace apf {
@@ -44,13 +45,32 @@ std::uint32_t frame_checksum(const std::vector<std::uint8_t>& header,
   return static_cast<std::uint32_t>((hash >> 32) ^ (hash & 0xFFFFFFFFull));
 }
 
+/// Largest text a payload may carry: the whole rendered state.
+constexpr std::size_t kMaxDocumentBytes = 1u << 20;
+
+/// Upper bound of a declared record count. The bytes that are present bound it
+/// much earlier: every list names the smallest size its records can have.
+constexpr std::size_t kMaxListRecords = 1u << 16;
+
+/// Diagnostic text is cut to the bound its reader accepts, so that a long
+/// reason never makes a whole answer unreadable.
+void encode_note(ByteWriter& writer, const std::string& value, std::size_t max_len) {
+  writer.text(bounded_text(value, max_len), max_len);
+}
+
+/// Device keys are identities: they are read with the bound they are
+/// registered with.
+std::string decode_key(ByteReader& reader) {
+  return reader.text(std::max<std::size_t>(256, reader.limits().max_metadata_bytes));
+}
+
 void encode_string_list(ByteWriter& writer, const std::vector<std::string>& values,
                         std::size_t max_count) {
-  writer.u32(static_cast<std::uint32_t>(values.size()));
-  for (const std::string& value : values) {
-    writer.text(value);
+  const std::size_t count = std::min(values.size(), max_count);
+  writer.u32(static_cast<std::uint32_t>(count));
+  for (std::size_t index = 0; index < count; ++index) {
+    encode_note(writer, values[index], 256);
   }
-  (void)max_count;
 }
 
 std::vector<std::string> decode_string_list(ByteReader& reader, std::size_t max_count) {
@@ -83,6 +103,8 @@ const char* to_string(MessageType type) noexcept {
     case MessageType::ReconcileResponse: return "RECONCILE_RESPONSE";
     case MessageType::AdminRequest: return "ADMIN_REQUEST";
     case MessageType::AdminResponse: return "ADMIN_RESPONSE";
+    case MessageType::CommandRequest: return "COMMAND_REQUEST";
+    case MessageType::CommandResponse: return "COMMAND_RESPONSE";
     case MessageType::Count: return "COUNT";
   }
   return "INVALID";
@@ -309,9 +331,9 @@ void encode_payload(ByteWriter& writer, const HelloMessage& message) {
   writer.u64(message.known_epoch.value());
   writer.u64(message.worker.value());
   writer.u64(message.worker_boot.value());
-  writer.text(message.backend);
-  writer.text(message.agent_version);
-  writer.text(message.instance);
+  encode_note(writer, message.backend, 256);
+  encode_note(writer, message.agent_version, 64);
+  encode_note(writer, message.instance, 256);
 }
 
 void decode_payload(ByteReader& reader, HelloMessage& message) {
@@ -330,7 +352,7 @@ void encode_payload(ByteWriter& writer, const HelloAckMessage& message) {
   writer.u64(message.assigned_worker.value());
   writer.u64(message.session_nonce);
   codec::encode(writer, message.limits);
-  writer.text(message.reason);
+  encode_note(writer, message.reason, 256);
 }
 
 void decode_payload(ByteReader& reader, HelloAckMessage& message) {
@@ -367,7 +389,7 @@ void encode_payload(ByteWriter& writer, const RegisterAckMessage& message) {
     writer.u64(id.value());
   }
   encode_string_list(writer, message.rejected_devices, 64);
-  writer.text(message.reason);
+  encode_note(writer, message.reason, 256);
 }
 
 void decode_payload(ByteReader& reader, RegisterAckMessage& message) {
@@ -414,7 +436,7 @@ void encode_payload(ByteWriter& writer, const EvidenceAckMessage& message) {
   for (const PartitionId id : message.revalidated_partitions) {
     writer.u64(id.value());
   }
-  writer.text(message.reason);
+  encode_note(writer, message.reason, 256);
 }
 
 void decode_payload(ByteReader& reader, EvidenceAckMessage& message) {
@@ -466,7 +488,7 @@ void encode_payload(ByteWriter& writer, const QueryRequestMessage& message) {
 void decode_payload(ByteReader& reader, QueryRequestMessage& message) {
   message.kind = codec::decode_enum<QueryKind>(
       reader, static_cast<std::uint8_t>(QueryKind::Count), "query kind");
-  message.key = reader.text(256);
+  message.key = decode_key(reader);
   message.attempt = PartitionAttemptId::from_value(reader.u64());
   message.partition = PartitionId::from_value(reader.u64());
   message.include_snapshot = reader.boolean();
@@ -475,7 +497,7 @@ void decode_payload(ByteReader& reader, QueryRequestMessage& message) {
 void encode_payload(ByteWriter& writer, const QueryResponseMessage& message) {
   codec::encode_enum(writer, message.kind);
   writer.boolean(message.found);
-  writer.text(message.detail);
+  encode_note(writer, message.detail, 512);
   writer.u32(static_cast<std::uint32_t>(message.devices.size()));
   for (const BackendAccelerator& device : message.devices) {
     codec::encode(writer, device);
@@ -490,7 +512,7 @@ void encode_payload(ByteWriter& writer, const QueryResponseMessage& message) {
   for (const WorkerRecord& worker : message.workers) {
     codec::encode(writer, worker);
   }
-  writer.text(message.snapshot_text, 1u << 18);
+  writer.text(message.snapshot_text, kMaxDocumentBytes);
 }
 
 void decode_payload(ByteReader& reader, QueryResponseMessage& message) {
@@ -498,25 +520,25 @@ void decode_payload(ByteReader& reader, QueryResponseMessage& message) {
       reader, static_cast<std::uint8_t>(QueryKind::Count), "query kind");
   message.found = reader.boolean();
   message.detail = reader.text(512);
-  message.devices = reader.list<BackendAccelerator>(64, 8, [](ByteReader& inner) {
+  message.devices = reader.list<BackendAccelerator>(kMaxListRecords, 256, [](ByteReader& inner) {
     return codec::decode_backend_accelerator(inner);
   });
   message.layout = codec::decode_layout(reader);
   message.attempt = codec::decode_attempt(reader);
-  message.partitions = reader.list<PartitionRecord>(256, 8, [](ByteReader& inner) {
+  message.partitions = reader.list<PartitionRecord>(kMaxListRecords, 256, [](ByteReader& inner) {
     return codec::decode_partition(inner);
   });
-  message.workers = reader.list<WorkerRecord>(64, 8, [](ByteReader& inner) {
+  message.workers = reader.list<WorkerRecord>(kMaxListRecords, 64, [](ByteReader& inner) {
     return codec::decode_worker(inner);
   });
-  message.snapshot_text = reader.text(1u << 18);
+  message.snapshot_text = reader.text(kMaxDocumentBytes);
 }
 
 void encode_payload(ByteWriter& writer, const FenceMessage& message) {
   writer.u64(message.worker.value());
   writer.u64(message.worker_boot.value());
   writer.u64(message.epoch.value());
-  writer.text(message.reason);
+  encode_note(writer, message.reason, 256);
 }
 
 void decode_payload(ByteReader& reader, FenceMessage& message) {
@@ -528,7 +550,7 @@ void decode_payload(ByteReader& reader, FenceMessage& message) {
 
 void encode_payload(ByteWriter& writer, const FenceAckMessage& message) {
   writer.boolean(message.acknowledged);
-  writer.text(message.reason);
+  encode_note(writer, message.reason, 256);
 }
 
 void decode_payload(ByteReader& reader, FenceAckMessage& message) {
@@ -559,7 +581,7 @@ void decode_payload(ByteReader& reader, HeartbeatAckMessage& message) {
 }
 
 void encode_payload(ByteWriter& writer, const ShutdownMessage& message) {
-  writer.text(message.reason);
+  encode_note(writer, message.reason, 256);
   writer.boolean(message.fence);
 }
 
@@ -570,8 +592,8 @@ void decode_payload(ByteReader& reader, ShutdownMessage& message) {
 
 void encode_payload(ByteWriter& writer, const ErrorResponseMessage& message) {
   writer.u16(static_cast<std::uint16_t>(message.code));
-  writer.text(message.message);
-  writer.text(message.detail);
+  encode_note(writer, message.message, 256);
+  encode_note(writer, message.detail, 512);
   writer.u64(message.sequence);
 }
 
@@ -593,19 +615,19 @@ void encode_payload(ByteWriter& writer, const ReconcileRequestMessage& message) 
 }
 
 void decode_payload(ByteReader& reader, ReconcileRequestMessage& message) {
-  message.stable_key = reader.text(256);
+  message.stable_key = decode_key(reader);
   message.allow_adoption = reader.boolean();
 }
 
 void encode_payload(ByteWriter& writer, const ReconcileResponseMessage& message) {
   writer.boolean(message.accepted);
-  writer.text(message.summary, 2048);
+  encode_note(writer, message.summary, 2048);
   writer.u32(message.matched);
   writer.u32(message.missing);
   writer.u32(message.unexpected);
   writer.u32(message.adopted);
   writer.boolean(message.revalidation_required);
-  writer.text(message.reason);
+  encode_note(writer, message.reason, 256);
 }
 
 void decode_payload(ByteReader& reader, ReconcileResponseMessage& message) {
@@ -626,7 +648,7 @@ void encode_payload(ByteWriter& writer, const AdminRequestMessage& message) {
   writer.u64(message.reservation.value());
   writer.u64(message.worker.value());
   writer.u64(message.worker_boot.value());
-  writer.text(message.reason);
+  encode_note(writer, message.reason, 256);
   writer.boolean(message.confirmed);
 }
 
@@ -700,7 +722,7 @@ void encode_payload(ByteWriter& writer, const CommandRequestMessage& message) {
   writer.u64(message.worker.value());
   writer.u64(message.worker_boot.value());
   writer.text(message.stable_key);
-  writer.text(message.reason);
+  encode_note(writer, message.reason, 512);
   writer.boolean(message.confirmed);
 }
 
@@ -714,7 +736,7 @@ void decode_payload(ByteReader& reader, CommandRequestMessage& message) {
   message.plan = PartitionPlanId::from_value(reader.u64());
   message.worker = WorkerId::from_value(reader.u64());
   message.worker_boot = WorkerBootId::from_value(reader.u64());
-  message.stable_key = reader.text(256);
+  message.stable_key = decode_key(reader);
   message.reason = reader.text(512);
   message.confirmed = reader.boolean();
 }
@@ -722,8 +744,8 @@ void decode_payload(ByteReader& reader, CommandRequestMessage& message) {
 void encode_payload(ByteWriter& writer, const CommandResponseMessage& message) {
   writer.boolean(message.accepted);
   writer.u16(static_cast<std::uint16_t>(message.code));
-  writer.text(message.message);
-  writer.text(message.detail, 4096);
+  encode_note(writer, message.message, 256);
+  encode_note(writer, message.detail, 4096);
   writer.u64(message.plan.value());
   writer.u64(message.plan_generation.value());
   codec::encode_enum(writer, message.plan_outcome);
@@ -773,7 +795,7 @@ void encode_payload(ByteWriter& writer, const CommandResponseMessage& message) {
   for (const PartitionRecord& record : message.partition_records) {
     codec::encode(writer, record);
   }
-  writer.text(message.snapshot_text, 1u << 18);
+  writer.text(message.snapshot_text, kMaxDocumentBytes);
 }
 
 void decode_payload(ByteReader& reader, CommandResponseMessage& message) {
@@ -796,7 +818,7 @@ void decode_payload(ByteReader& reader, CommandResponseMessage& message) {
   message.planned_partitions = reader.list<PlannedPartition>(512, 8, [](ByteReader& inner) {
     return codec::decode_planned_partition(inner);
   });
-  message.candidates = reader.list<CandidateEvaluation>(64, 8, [](ByteReader& inner) {
+  message.candidates = reader.list<CandidateEvaluation>(kMaxListRecords, 32, [](ByteReader& inner) {
     return codec::decode_candidate(inner);
   });
   message.reservation = PartitionReservationId::from_value(reader.u64());
@@ -821,23 +843,23 @@ void decode_payload(ByteReader& reader, CommandResponseMessage& message) {
   message.accelerator = AcceleratorId::from_value(reader.u64());
   message.coordinator_epoch = CoordinatorEpoch::from_value(reader.u64());
   message.layout = codec::decode_layout(reader);
-  message.devices = reader.list<BackendAccelerator>(64, 8, [](ByteReader& inner) {
+  message.devices = reader.list<BackendAccelerator>(kMaxListRecords, 256, [](ByteReader& inner) {
     return codec::decode_backend_accelerator(inner);
   });
-  message.workers = reader.list<WorkerRecord>(64, 8, [](ByteReader& inner) {
+  message.workers = reader.list<WorkerRecord>(kMaxListRecords, 64, [](ByteReader& inner) {
     return codec::decode_worker(inner);
   });
-  message.partition_records = reader.list<PartitionRecord>(512, 8, [](ByteReader& inner) {
+  message.partition_records = reader.list<PartitionRecord>(kMaxListRecords, 256, [](ByteReader& inner) {
     return codec::decode_partition(inner);
   });
-  message.snapshot_text = reader.text(1u << 18);
+  message.snapshot_text = reader.text(kMaxDocumentBytes);
 }
 
 void encode_payload(ByteWriter& writer, const AdminResponseMessage& message) {
   writer.boolean(message.accepted);
   writer.u16(static_cast<std::uint16_t>(message.code));
-  writer.text(message.message);
-  writer.text(message.detail);
+  encode_note(writer, message.message, 256);
+  encode_note(writer, message.detail, 512);
 }
 
 void decode_payload(ByteReader& reader, AdminResponseMessage& message) {

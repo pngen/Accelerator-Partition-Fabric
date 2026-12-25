@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <deque>
 #include <mutex>
 #include <thread>
 
@@ -26,7 +27,10 @@ struct PartitionWorker::Impl {
   std::uint64_t sequence{0};
   std::uint64_t applied{0};
   bool fenced{false};
-  bool shutdown{false};
+  std::atomic<bool> shutdown{false};
+  /// Requests that arrived while an acknowledgement was awaited. The
+  /// coordinator may use an incarnation as soon as it is registered.
+  std::deque<Frame> deferred;
   std::atomic<bool> connected{false};
   bool ambiguous_next{false};
 
@@ -44,6 +48,64 @@ struct PartitionWorker::Impl {
       outbound.sequence = ++sequence;
     }
     return channel->send(outbound);
+  }
+
+  /// Answers a request. An answer that does not fit the bounds ends the
+  /// connection, which the coordinator classifies as an unknown outcome.
+  template <class Message>
+  Status reply(const Frame& request, MessageType type, const Message& message) {
+    Result<std::vector<std::uint8_t>> payload = try_pack_payload(message, limits);
+    Status sent = payload.ok() ? success() : Status(payload.error());
+    if (sent.ok()) {
+      Frame frame;
+      frame.type = type;
+      frame.flags = to_flags(FrameFlag::Response);
+      // The request sequence is echoed so the coordinator can correlate the
+      // answer with exactly one outstanding request.
+      frame.sequence = request.sequence;
+      frame.coordinator_epoch = epoch;
+      frame.worker = id;
+      frame.worker_boot = boot;
+      frame.payload = std::move(payload.value());
+      sent = send(frame);
+    }
+    if (!sent.ok()) {
+      connected.store(false);
+      channel->shutdown();
+    }
+    return sent;
+  }
+
+  /// Waits for one answer of the coordinator and keeps the requests that
+  /// arrive before it for serve_forever.
+  Result<Frame> await_reply(MessageType expected) {
+    for (;;) {
+      Result<Frame> frame = channel->receive();
+      if (!frame.ok() || frame.value().type == expected) {
+        return frame;
+      }
+      switch (frame.value().type) {
+        case MessageType::MutationRequest:
+        case MessageType::QueryRequest:
+        case MessageType::FenceWorker:
+        case MessageType::Heartbeat:
+        case MessageType::Shutdown:
+          deferred.push_back(std::move(frame.value()));
+          break;
+        case MessageType::ErrorResponse: {
+          Result<ErrorResponseMessage> error = unpack_payload<ErrorResponseMessage>(
+              frame.value().payload.data(), frame.value().payload.size(), limits);
+          if (!error.ok()) {
+            return error.error();
+          }
+          return make_error(error.value().code, error.value().message, error.value().detail);
+        }
+        default:
+          return make_error(ErrorCode::ProtocolViolation,
+                            "coordinator sent an unexpected message type",
+                            to_string(frame.value().type));
+      }
+    }
   }
 
   Status checkpoint() {
@@ -121,7 +183,7 @@ CoordinatorEpoch PartitionWorker::epoch() const noexcept { return impl_->epoch; 
 
 AcceleratorBackend& PartitionWorker::backend() { return *impl_->backend; }
 
-bool PartitionWorker::shutdown_requested() const { return impl_->shutdown; }
+bool PartitionWorker::shutdown_requested() const { return impl_->shutdown.load(); }
 
 Status PartitionWorker::checkpoint_device_state() { return impl_->checkpoint(); }
 
@@ -152,18 +214,18 @@ Status PartitionWorker::republish_evidence() {
   frame.coordinator_epoch = impl_->epoch;
   frame.worker = impl_->id;
   frame.worker_boot = impl_->boot;
-  frame.payload = pack_payload(publish, impl_->limits);
+  Result<std::vector<std::uint8_t>> payload = try_pack_payload(publish, impl_->limits);
+  if (!payload.ok()) {
+    return payload.error();
+  }
+  frame.payload = std::move(payload.value());
   const Status sent = impl_->send(frame);
   if (!sent.ok()) {
     return sent;
   }
-  Result<Frame> reply = impl_->channel->receive();
+  Result<Frame> reply = impl_->await_reply(MessageType::EvidenceAck);
   if (!reply.ok()) {
     return reply.error();
-  }
-  if (reply.value().type != MessageType::EvidenceAck) {
-    return failure(ErrorCode::ProtocolViolation, "coordinator did not acknowledge evidence",
-                   to_string(reply.value().type));
   }
   Result<EvidenceAckMessage> ack = unpack_payload<EvidenceAckMessage>(
       reply.value().payload.data(), reply.value().payload.size(), impl_->limits);
@@ -206,13 +268,9 @@ Status PartitionWorker::start() {
   if (!status.ok()) {
     return status;
   }
-  Result<Frame> reply = impl_->channel->receive();
+  Result<Frame> reply = impl_->await_reply(MessageType::HelloAck);
   if (!reply.ok()) {
     return reply.error();
-  }
-  if (reply.value().type != MessageType::HelloAck) {
-    return failure(ErrorCode::ProtocolViolation, "coordinator did not answer the handshake",
-                   to_string(reply.value().type));
   }
   Result<HelloAckMessage> ack = unpack_payload<HelloAckMessage>(
       reply.value().payload.data(), reply.value().payload.size(), impl_->limits);
@@ -250,18 +308,19 @@ Status PartitionWorker::start() {
   register_frame.coordinator_epoch = impl_->epoch;
   register_frame.worker = impl_->id;
   register_frame.worker_boot = impl_->boot;
-  register_frame.payload = pack_payload(registration, impl_->limits);
+  Result<std::vector<std::uint8_t>> registration_payload =
+      try_pack_payload(registration, impl_->limits);
+  if (!registration_payload.ok()) {
+    return registration_payload.error();
+  }
+  register_frame.payload = std::move(registration_payload.value());
   status = impl_->send(register_frame);
   if (!status.ok()) {
     return status;
   }
-  Result<Frame> register_reply = impl_->channel->receive();
+  Result<Frame> register_reply = impl_->await_reply(MessageType::RegisterAck);
   if (!register_reply.ok()) {
     return register_reply.error();
-  }
-  if (register_reply.value().type != MessageType::RegisterAck) {
-    return failure(ErrorCode::ProtocolViolation, "coordinator did not answer registration",
-                   to_string(register_reply.value().type));
   }
   Result<RegisterAckMessage> register_ack = unpack_payload<RegisterAckMessage>(
       register_reply.value().payload.data(), register_reply.value().payload.size(),
@@ -295,11 +354,12 @@ Status PartitionWorker::stop() {
     return success();
   }
   impl_->shutdown = true;
-  (void)impl_->checkpoint();
+  const Status saved = impl_->checkpoint();
   if (impl_->channel != nullptr) {
-    impl_->channel->close();
+    // A thread in serve_forever may still be waiting on the socket.
+    impl_->channel->shutdown();
   }
-  return success();
+  return saved;
 }
 
 Status PartitionWorker::serve_forever() {
@@ -307,7 +367,13 @@ Status PartitionWorker::serve_forever() {
     return failure(ErrorCode::Closed, "worker is not connected");
   }
   while (!impl_->shutdown) {
-    Result<Frame> frame = impl_->channel->receive();
+    Result<Frame> frame = make_error(ErrorCode::Closed, "no frame has been received");
+    if (!impl_->deferred.empty()) {
+      frame = std::move(impl_->deferred.front());
+      impl_->deferred.pop_front();
+    } else {
+      frame = impl_->channel->receive();
+    }
     if (!frame.ok()) {
       impl_->connected.store(false);
       // The coordinator went away or closed the connection: that ends this
@@ -346,11 +412,20 @@ Status PartitionWorker::serve_forever() {
           if (applied.ok()) {
             result.result = applied.value();
           } else {
+            // The call did not complete, so whether anything was applied is
+            // unknown. Reporting a refusal would hand the capacity out again.
             result.result.accepted = false;
+            result.result.ambiguous = true;
             result.result.detail = to_string(applied.error());
           }
           impl_->applied += 1;
-          (void)impl_->checkpoint();
+          const std::uint32_t every = std::max<std::uint32_t>(1, impl_->options.checkpoint_every);
+          if (impl_->ambiguous_next || impl_->applied % every == 0) {
+            const Status saved = impl_->checkpoint();
+            if (!saved.ok()) {
+              result.result.detail += "; device model not saved: " + to_string(saved.error());
+            }
+          }
           if (impl_->ambiguous_next) {
             // The physical change has happened and is checkpointed; this
             // incarnation now disappears before acknowledging it.
@@ -358,17 +433,8 @@ Status PartitionWorker::serve_forever() {
             std::_Exit(24);
           }
         }
-        Frame reply;
-        reply.type = MessageType::MutationResult;
-        reply.flags = to_flags(FrameFlag::Response);
-        reply.sequence = frame.value().sequence;
-        reply.coordinator_epoch = impl_->epoch;
-        reply.worker = impl_->id;
-        reply.worker_boot = impl_->boot;
-        reply.payload = pack_payload(result, impl_->limits);
-        const Status sent = impl_->send(reply);
+        const Status sent = impl_->reply(frame.value(), MessageType::MutationResult, result);
         if (!sent.ok()) {
-          impl_->connected.store(false);
           return sent;
         }
         break;
@@ -407,19 +473,8 @@ Status PartitionWorker::serve_forever() {
             response.detail = "worker only answers layout and accelerator queries";
             break;
         }
-        Frame reply;
-        reply.type = MessageType::QueryResponse;
-        reply.flags = to_flags(FrameFlag::Response);
-        // The request sequence is echoed so the coordinator can correlate the
-        // answer with exactly one outstanding query.
-        reply.sequence = frame.value().sequence;
-        reply.coordinator_epoch = impl_->epoch;
-        reply.worker = impl_->id;
-        reply.worker_boot = impl_->boot;
-        reply.payload = pack_payload(response, impl_->limits);
-        const Status sent = impl_->send(reply);
+        const Status sent = impl_->reply(frame.value(), MessageType::QueryResponse, response);
         if (!sent.ok()) {
-          impl_->connected.store(false);
           return sent;
         }
         break;
@@ -436,16 +491,8 @@ Status PartitionWorker::serve_forever() {
         if (ack.acknowledged) {
           impl_->fenced = true;
         }
-        Frame reply;
-        reply.type = MessageType::FenceAck;
-        reply.flags = to_flags(FrameFlag::Response);
-        reply.coordinator_epoch = impl_->epoch;
-        reply.worker = impl_->id;
-        reply.worker_boot = impl_->boot;
-        reply.payload = pack_payload(ack, impl_->limits);
-        const Status sent = impl_->send(reply);
+        const Status sent = impl_->reply(frame.value(), MessageType::FenceAck, ack);
         if (!sent.ok()) {
-          impl_->connected.store(false);
           return sent;
         }
         break;
@@ -460,23 +507,17 @@ Status PartitionWorker::serve_forever() {
         ack.epoch = impl_->epoch;
         ack.received_at_ms = impl_->clock->now_ms();
         ack.allowed_attempts = impl_->applied;
-        Frame reply;
-        reply.type = MessageType::HeartbeatAck;
-        reply.flags = to_flags(FrameFlag::Response);
-        reply.coordinator_epoch = impl_->epoch;
-        reply.worker = impl_->id;
-        reply.worker_boot = impl_->boot;
-        reply.payload = pack_payload(ack, impl_->limits);
-        (void)impl_->send(reply);
+        const Status sent = impl_->reply(frame.value(), MessageType::HeartbeatAck, ack);
+        if (!sent.ok()) {
+          return sent;
+        }
         break;
       }
       case MessageType::Shutdown: {
         impl_->shutdown = true;
         (void)impl_->checkpoint();
         impl_->connected.store(false);
-        if (impl_->channel != nullptr) {
-          impl_->channel->close();
-        }
+        impl_->channel->shutdown();
         return success();
       }
       case MessageType::ErrorResponse: {

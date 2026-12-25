@@ -41,6 +41,11 @@ Status PartitionCapability::validate(const Limits& limits, bool require_accelera
       unsupported_reason.size() > limits.max_metadata_bytes) {
     return failure(ErrorCode::LimitExceeded, "capability metadata string is too long");
   }
+  if (!is_valid_utf8(mechanism_name) || !is_valid_utf8(backend_name) ||
+      !is_valid_utf8(backend_version) || !is_valid_utf8(driver_version) ||
+      !is_valid_utf8(tooling_requirement) || !is_valid_utf8(unsupported_reason)) {
+    return failure(ErrorCode::InvalidArgument, "capability metadata is not valid UTF-8");
+  }
   if (supported_profiles.size() > limits.max_profiles) {
     return failure(ErrorCode::LimitExceeded, "capability publishes too many profiles");
   }
@@ -112,9 +117,19 @@ bool PartitionCapability::same_capability_as(const PartitionCapability& other) c
 }
 
 std::uint64_t capability_digest(const PartitionCapability& capability) noexcept {
+  // Generations and evidence say when and by whom the capability was observed,
+  // not what it is: a republication of the same capability must look the same.
+  PartitionCapability content = capability;
+  content.accelerator = AcceleratorId{};
+  content.device_generation = AcceleratorGeneration{};
+  content.generation = CapabilityGeneration{};
+  content.evidence = EvidenceStamp{};
+  content.evidence.provenance = capability.evidence.provenance;
   Limits limits;
+  limits.max_metadata_bytes = 1u << 20;
+  limits.max_frame_bytes = 64u << 20;
   ByteWriter writer(&limits, 512);
-  codec::encode(writer, capability);
+  codec::encode(writer, content);
   if (!writer.ok()) {
     return 0;
   }

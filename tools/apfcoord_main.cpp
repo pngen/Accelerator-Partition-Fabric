@@ -8,6 +8,7 @@
 #include "apf/process.hpp"
 #include "apf/version.hpp"
 
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -30,6 +31,13 @@ void usage() {
       "\n"
       "Prints APF-COORDINATOR-READY <endpoint> <epoch> once it is serving, then\n"
       "serves the framed protocol until a shutdown command arrives.\n");
+}
+
+/// Whole decimal numbers only; anything else is an error, never a default.
+bool parse_number(const std::string& text, std::uint64_t& out) {
+  const std::from_chars_result result =
+      std::from_chars(text.data(), text.data() + text.size(), out);
+  return result.ec == std::errc{} && result.ptr == text.data() + text.size() && !text.empty();
 }
 
 }  // namespace
@@ -63,7 +71,12 @@ int main(int argc, char** argv) {
     } else if (argument == "--instance") {
       options.fabric.instance_id = value;
     } else if (argument == "--max-workers") {
-      options.limits.max_workers = static_cast<std::size_t>(std::stoull(value));
+      std::uint64_t workers = 0;
+      if (!parse_number(value, workers) || workers == 0 || workers > 4096) {
+        std::fprintf(stderr, "error: --max-workers must be a number from 1 to 4096\n");
+        return 2;
+      }
+      options.limits.max_workers = static_cast<std::size_t>(workers);
     } else {
       std::fprintf(stderr, "error: unknown option %s\n", argument.c_str());
       return 2;

@@ -1,6 +1,7 @@
 #include "apf/process.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -11,8 +12,10 @@
 #if defined(_WIN32)
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <cerrno>
 #include <csignal>
 #include <climits>
 #endif
@@ -248,7 +251,11 @@ Result<int> ChildProcess::wait() {
     return exit_code_;
   }
   int status = 0;
-  if (waitpid(static_cast<pid_t>(handle_), &status, 0) < 0) {
+  pid_t reaped = 0;
+  do {
+    reaped = waitpid(static_cast<pid_t>(handle_), &status, 0);
+  } while (reaped < 0 && errno == EINTR);
+  if (reaped < 0) {
     return make_error(ErrorCode::Internal, "failed to wait for the child process");
   }
   reaped_ = true;
@@ -437,14 +444,89 @@ Result<std::string> read_file(std::string_view path) {
   }
   std::ifstream stream(std::filesystem::path(path), std::ios::binary);
   if (!stream) {
-    return make_error(ErrorCode::NotFound, "could not open file", std::string(path));
+    // Only a file that is positively absent is missing. One that exists but
+    // cannot be read must never be mistaken for a fresh start.
+    std::error_code error;
+    const std::filesystem::file_status status =
+        std::filesystem::status(std::filesystem::path(path), error);
+    if (status.type() == std::filesystem::file_type::not_found) {
+      return make_error(ErrorCode::NotFound, "could not open file", std::string(path));
+    }
+    return make_error(ErrorCode::Internal, "file exists but cannot be read", std::string(path));
   }
-  std::string data((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+  std::string data;
+  std::array<char, 65536> chunk{};
+  while (stream) {
+    stream.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+    data.append(chunk.data(), static_cast<std::size_t>(stream.gcount()));
+  }
   if (stream.bad()) {
     return make_error(ErrorCode::Internal, "read failed", std::string(path));
   }
   return data;
 }
+
+namespace {
+
+/// Writes a new file and returns only after its contents reached the device.
+Status write_file_durably(const std::filesystem::path& path, std::string_view data) {
+#if defined(_WIN32)
+  HANDLE file = INVALID_HANDLE_VALUE;
+  for (int attempt = 0; attempt < 50; ++attempt) {
+    file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                       FILE_ATTRIBUTE_NORMAL, nullptr);
+    const DWORD error = GetLastError();
+    if (file != INVALID_HANDLE_VALUE ||
+        (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) {
+      break;
+    }
+    // A scanner may still hold the file of the previous save.
+    Sleep(10);
+  }
+  if (file == INVALID_HANDLE_VALUE) {
+    return failure(ErrorCode::Internal, "could not open the temporary file", path.string());
+  }
+  bool written = true;
+  std::size_t offset = 0;
+  while (written && offset < data.size()) {
+    const auto chunk =
+        static_cast<DWORD>(std::min<std::size_t>(data.size() - offset, std::size_t{1} << 30));
+    DWORD done = 0;
+    written = WriteFile(file, data.data() + offset, chunk, &done, nullptr) != FALSE && done != 0;
+    offset += done;
+  }
+  const bool flushed = written && FlushFileBuffers(file) != FALSE;
+  const bool closed = CloseHandle(file) != FALSE;
+  if (!flushed || !closed) {
+    (void)DeleteFileW(path.c_str());
+    return failure(ErrorCode::Internal, "could not write the temporary file", path.string());
+  }
+#else
+  const int file = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (file < 0) {
+    return failure(ErrorCode::Internal, "could not open the temporary file", path.string());
+  }
+  bool written = true;
+  std::size_t offset = 0;
+  while (written && offset < data.size()) {
+    const ssize_t done = ::write(file, data.data() + offset, data.size() - offset);
+    if (done < 0 && errno == EINTR) {
+      continue;
+    }
+    written = done > 0;
+    offset += written ? static_cast<std::size_t>(done) : 0;
+  }
+  const bool flushed = written && ::fsync(file) == 0;
+  const bool closed = ::close(file) == 0;
+  if (!flushed || !closed) {
+    (void)::unlink(path.c_str());
+    return failure(ErrorCode::Internal, "could not write the temporary file", path.string());
+  }
+#endif
+  return success();
+}
+
+}  // namespace
 
 Status write_file_atomic(std::string_view path, std::string_view data) {
   if (!is_path_safe(path)) {
@@ -461,44 +543,59 @@ Status write_file_atomic(std::string_view path, std::string_view data) {
                      directory.string());
     }
   }
-  const std::string temporary =
-      (directory / (target.filename().string() + ".tmp")).string();
-  {
-    std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
-    if (!stream) {
-      return failure(ErrorCode::Internal, "could not open the temporary file", temporary);
-    }
-    stream.write(data.data(), static_cast<std::streamsize>(data.size()));
-    stream.flush();
-    if (!stream) {
-      return failure(ErrorCode::Internal, "could not write the temporary file", temporary);
-    }
+  const std::filesystem::path temporary =
+      directory / (target.filename().native() + std::filesystem::path(".tmp").native());
+  const Status written = write_file_durably(temporary, data);
+  if (!written.ok()) {
+    return written;
   }
   // Verify the temporary file before it becomes authoritative.
-  const std::uint64_t size = file_size(temporary);
-  if (size != data.size()) {
-    (void)remove_file(temporary);
+  std::error_code size_error;
+  const auto size = std::filesystem::file_size(temporary, size_error);
+  if (size_error || size != data.size()) {
+    std::error_code ignored;
+    std::filesystem::remove(temporary, ignored);
     return failure(ErrorCode::Internal, "temporary file size does not match the payload",
-                   std::to_string(size) + " != " + std::to_string(data.size()));
+                   temporary.string());
   }
 #if defined(_WIN32)
-  const std::wstring wide_temporary = widen(temporary);
-  const std::wstring wide_target = widen(target.string());
-  if (MoveFileExW(wide_temporary.c_str(), wide_target.c_str(),
-                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == FALSE) {
-    (void)remove_file(temporary);
-    return failure(ErrorCode::Internal, "atomic replacement failed",
-                   std::to_string(GetLastError()));
+  // A scanner or a reader may hold the target open for a moment; that is not a
+  // failed save.
+  DWORD last_error = ERROR_SUCCESS;
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    if (MoveFileExW(temporary.c_str(), target.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE) {
+      return success();
+    }
+    last_error = GetLastError();
+    if (last_error != ERROR_ACCESS_DENIED && last_error != ERROR_SHARING_VIOLATION) {
+      break;
+    }
+    Sleep(10);
   }
+  std::error_code ignored;
+  std::filesystem::remove(temporary, ignored);
+  return failure(ErrorCode::Internal, "atomic replacement failed", std::to_string(last_error));
 #else
   std::error_code error;
   std::filesystem::rename(temporary, target, error);
   if (error) {
-    (void)remove_file(temporary);
+    std::error_code ignored;
+    std::filesystem::remove(temporary, ignored);
     return failure(ErrorCode::Internal, "atomic replacement failed", error.message());
   }
-#endif
+  // The new directory entry is durable only when the directory is.
+  const std::string directory_name = directory.empty() ? std::string(".") : directory.string();
+  const int handle = ::open(directory_name.c_str(), O_RDONLY);
+  const bool synced = handle >= 0 && ::fsync(handle) == 0;
+  if (handle >= 0) {
+    ::close(handle);
+  }
+  if (!synced) {
+    return failure(ErrorCode::Internal, "could not flush the target directory", directory_name);
+  }
   return success();
+#endif
 }
 
 Result<std::vector<std::string>> list_directory(std::string_view path) {

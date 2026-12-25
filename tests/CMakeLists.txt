@@ -12,7 +12,9 @@ set(APF_TEST_SOURCES
   unit_runtime.cpp
   property_fabric.cpp
   concurrency_fabric.cpp
-  adversarial.cpp)
+  adversarial.cpp
+  contract_fabric.cpp
+  contract_control_plane.cpp)
 
 add_executable(apf_tests ${APF_TEST_SOURCES})
 target_link_libraries(apf_tests PRIVATE apf_test_support)

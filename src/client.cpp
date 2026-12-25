@@ -46,7 +46,11 @@ Result<CommandResponseMessage> CoordinatorClient::command(const CommandRequestMe
   frame.type = MessageType::CommandRequest;
   frame.flags = to_flags(FrameFlag::Request);
   frame.sequence = ++sequence_;
-  frame.payload = pack_payload(outbound, limits_);
+  Result<std::vector<std::uint8_t>> payload = try_pack_payload(outbound, limits_);
+  if (!payload.ok()) {
+    return payload.error();
+  }
+  frame.payload = std::move(payload.value());
   const Status sent = channel_->send(frame);
   if (!sent.ok()) {
     close();
@@ -74,7 +78,11 @@ Result<CommandResponseMessage> CoordinatorClient::command(const CommandRequestMe
       }
       return make_error(error.value().code, error.value().message, error.value().detail);
     }
-    return make_error(ErrorCode::ProtocolViolation,
+    // The answer is still outstanding: it must not be taken for the answer to
+    // a later command.
+    close();
+    return make_error(reply.value().type == MessageType::Shutdown ? ErrorCode::Closed
+                                                                  : ErrorCode::ProtocolViolation,
                       "coordinator sent an unexpected message type",
                       to_string(reply.value().type));
   }

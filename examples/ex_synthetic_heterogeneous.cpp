@@ -20,6 +20,9 @@ int main() {
   apf::PartitionFabric fabric(options);
   apf::PlanningPolicy policy = apf::make_default_policy(apf::PolicyGeneration::first());
   policy.allow_destructive_reconfiguration = true;
+  // The default policy schedules at most four mutations in one plan; this
+  // example compares whole-device layouts.
+  policy.max_partition_mutations_per_plan = 16;
   if (!fabric.set_policy(policy).ok()) {
     return 1;
   }

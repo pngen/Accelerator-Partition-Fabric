@@ -4,6 +4,8 @@
 #include "apf/process.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <map>
 #include <set>
 #include <string>
@@ -817,6 +819,8 @@ Status SyntheticBackend::import_state(std::string_view bytes) {
                    std::to_string(version));
   }
   std::lock_guard<std::mutex> lock(impl_->mutex);
+  // Decoded into a copy: a payload that turns out malformed changes nothing.
+  std::map<std::string, Impl::Device> devices = impl_->devices;
   const std::uint32_t device_count = reader.u32();
   if (device_count > 64) {
     return failure(ErrorCode::LimitExceeded, "synthetic state payload declares too many devices");
@@ -830,7 +834,8 @@ Status SyntheticBackend::import_state(std::string_view bytes) {
     if (partition_count > 512) {
       return failure(ErrorCode::LimitExceeded, "synthetic state declares too many partitions");
     }
-    Impl::Device* device = impl_->find(key);
+    const auto configured = devices.find(key);
+    Impl::Device* device = configured == devices.end() ? nullptr : &configured->second;
     if (device == nullptr) {
       // A device the operator no longer configures is skipped rather than
       // resurrected from a stale file.
@@ -872,6 +877,7 @@ Status SyntheticBackend::import_state(std::string_view bytes) {
     return failure(ErrorCode::InvalidArgument, "synthetic state payload is malformed",
                    to_string(finished.error()));
   }
+  impl_->devices = std::move(devices);
   return success();
 }
 

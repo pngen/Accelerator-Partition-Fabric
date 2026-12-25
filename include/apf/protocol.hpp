@@ -119,6 +119,12 @@ class FramedChannel {
 
   bool valid() const noexcept;
   void close() noexcept;
+  /// Ends the connection and wakes every thread that waits on it, but keeps the
+  /// socket until close(): another thread may still be using it.
+  void shutdown() noexcept { socket_.shutdown_both(); }
+  void set_send_timeout(std::uint32_t milliseconds) noexcept {
+    socket_.set_send_timeout(milliseconds);
+  }
   std::uint64_t frames_sent() const noexcept;
   std::uint64_t frames_received() const noexcept;
   const Limits& limits() const noexcept { return limits_; }
@@ -130,7 +136,6 @@ class FramedChannel {
   TcpSocket socket_;
   Limits limits_{};
   std::uint64_t send_sequence_{0};
-  std::uint64_t recv_sequence_{0};
   std::uint64_t frames_sent_{0};
   std::uint64_t frames_received_{0};
 };
@@ -465,6 +470,18 @@ template <class Message>
 std::vector<std::uint8_t> pack_payload(const Message& message, const Limits& limits) {
   ByteWriter writer(&limits);
   encode_payload(writer, message);
+  return writer.take();
+}
+
+/// The same, reporting a message that cannot be encoded within the bounds
+/// instead of returning the part that was.
+template <class Message>
+Result<std::vector<std::uint8_t>> try_pack_payload(const Message& message, const Limits& limits) {
+  ByteWriter writer(&limits);
+  encode_payload(writer, message);
+  if (!writer.ok()) {
+    return writer.error();
+  }
   return writer.take();
 }
 

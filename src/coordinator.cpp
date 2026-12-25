@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <exception>
 #include <map>
+#include <mutex>
 #include <thread>
 
 namespace apf {
@@ -20,20 +23,43 @@ struct Session {
   WorkerBootId worker_boot{};
   std::string backend;
   bool worker_session{false};
+  /// Beyond the session bound: told so when it speaks, and served no further.
+  bool refused{false};
   std::atomic<bool> closed{false};
   // Set as the session thread's last act, once it no longer needs any lock.
   std::atomic<bool> finished{false};
   std::thread thread;
-  std::mutex send_mutex;
+  std::timed_mutex send_mutex;
   std::uint64_t sequence{0};
 
   Status send(const Frame& frame) {
-    std::lock_guard<std::mutex> lock(send_mutex);
+    std::lock_guard<std::timed_mutex> lock(send_mutex);
     Frame outbound = frame;
     if (outbound.sequence == 0) {
       outbound.sequence = ++sequence;
     }
     return channel.send(outbound);
+  }
+
+  /// Sends a last notice. A peer that does not read cannot hold up whoever
+  /// gives the connection up.
+  void send_notice(const Frame& frame) {
+    std::unique_lock<std::timed_mutex> lock(send_mutex, std::chrono::milliseconds(250));
+    if (!lock.owns_lock()) {
+      return;
+    }
+    channel.set_send_timeout(250);
+    Frame outbound = frame;
+    outbound.sequence = ++sequence;
+    (void)channel.send(outbound);
+  }
+
+  /// Releases the socket once no other thread can still be sending on it.
+  void close() {
+    closed.store(true);
+    channel.shutdown();
+    std::lock_guard<std::timed_mutex> lock(send_mutex);
+    channel.close();
   }
 };
 
@@ -49,6 +75,19 @@ void attach_profiles(const FabricSnapshot& snapshot, BackendAccelerator& device)
     if (profile != nullptr) {
       device.profiles.push_back(*profile);
     }
+  }
+}
+
+/// Commands whose effect is part of the durable state.
+bool command_changes_durable_state(CommandKind kind) {
+  switch (kind) {
+    case CommandKind::Plan:
+    case CommandKind::PlanReconfiguration:
+    case CommandKind::PersistState:
+    case CommandKind::ShutdownCoordinator:
+      return false;
+    default:
+      return !command_is_read_only(kind);
   }
 }
 
@@ -96,6 +135,11 @@ struct PartitionCoordinator::Impl {
   std::atomic<std::uint64_t> next_query_sequence{1};
   std::map<std::uint64_t, std::shared_ptr<PendingQuery>> pending_queries;
   std::condition_variable query_cv;
+
+  /// Makes admitting a worker incarnation one step: the check that it is not
+  /// connected, its registration and the replacement of its predecessor.
+  std::mutex registration_mutex;
+
   PersistenceStore store;
 
   void fail_pending_queries(const std::shared_ptr<Session>& session, const std::string& reason) {
@@ -117,9 +161,6 @@ struct PartitionCoordinator::Impl {
     }
     query_cv.notify_all();
   }
-  bool pending_shutdown{false};
-  std::string pending_shutdown_reason;
-
   Status persist_now() {
     if (!options.persist || options.state_path.empty()) {
       return success();
@@ -133,6 +174,46 @@ struct PartitionCoordinator::Impl {
     return fabric->save(store);
   }
 
+  /// Serves one connection until it ends, then takes its authority away.
+  void serve_session(const std::shared_ptr<Session>& session);
+
+  /// Answers on a session. An answer that does not fit the bounds is reported
+  /// as an error instead of being sent in part.
+  template <class Message>
+  Status reply(Session& session, MessageType type, const Message& message) {
+    Result<std::vector<std::uint8_t>> payload = try_pack_payload(message, limits);
+    if (!payload.ok()) {
+      return payload.error();
+    }
+    Frame frame;
+    frame.type = type;
+    frame.flags = to_flags(FrameFlag::Response);
+    frame.coordinator_epoch = fabric->coordinator_epoch();
+    frame.worker = session.worker;
+    frame.worker_boot = session.worker_boot;
+    frame.payload = std::move(payload.value());
+    return session.send(frame);
+  }
+
+  /// Settles an attempt that was registered but never sent: nothing can have
+  /// been applied, so the capacity it used is free again.
+  void withdraw_attempt(const PartitionAttemptId& attempt, const std::string& reason) {
+    BackendMutationResult nothing_applied;
+    nothing_applied.accepted = false;
+    nothing_applied.detail = reason;
+    (void)fabric->apply_mutation_result(attempt, nothing_applied, nullptr);
+  }
+
+  /// Marks an outcome whose durable record could not be written.
+  void note_unsaved(MutationOutcome& outcome) {
+    const Status saved = persist_now();
+    if (!saved.ok()) {
+      outcome.message += "; the durable state could not be saved: " + to_string(saved.error());
+      outcome.explanation.add(ExplanationCode::PersistenceRejected, outcome.attempt.str(),
+                              to_string(saved.error()));
+    }
+  }
+
   /// Handles one inbound frame on a session.
   Status handle_session_frame(Session& session, const Frame& frame);
   /// Resolves the worker that owns a device when the caller did not name one,
@@ -140,11 +221,22 @@ struct PartitionCoordinator::Impl {
   Result<BackendLayout> resolve_and_query_layout(const WorkerId& worker,
                                                  const WorkerBootId& worker_boot,
                                                  const std::string& stable_key);
+  /// The incarnation that currently owns a device when the caller named none.
+  Status resolve_owner(const std::string& stable_key, WorkerId& worker, WorkerBootId& worker_boot);
+  /// Refuses an incarnation other than the one that published the device.
+  Status check_owner(const AcceleratorId& accelerator, const WorkerId& worker,
+                     const WorkerBootId& worker_boot) const;
+
   Status handle_command(Session& session, const Frame& frame, const CommandRequestMessage& request);
-  Status handle_mutation_result(const Frame& frame);
+  Status handle_mutation_result(Session& session, const Frame& frame);
   Status handle_register(Session& session, const Frame& frame, const RegisterWorkerMessage& message);
   Status handle_evidence(Session& session, const Frame& frame, const EvidencePublishMessage& message);
   Status handle_query(Session& session, const Frame& frame, const QueryRequestMessage& request);
+
+  /// The key a device is addressed with, which need not be its UUID.
+  std::string device_key(const AcceleratorRecord& accelerator) const {
+    return fabric->accelerator_key(accelerator.id).value_or(accelerator.identifiers.uuid);
+  }
 
   std::shared_ptr<Session> find_session(const WorkerId& worker, const WorkerBootId& boot) const {
     std::lock_guard<std::mutex> lock(sessions_mutex);
@@ -247,7 +339,10 @@ bool PartitionCoordinator::running() const { return impl_->running.load(); }
 
 bool PartitionCoordinator::closed() const { return impl_->fabric->closed(); }
 
-bool PartitionCoordinator::shutdown_requested() const { return impl_->shutdown_flag; }
+bool PartitionCoordinator::shutdown_requested() const {
+  std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+  return impl_->shutdown_flag;
+}
 
 std::vector<WorkerRecord> PartitionCoordinator::workers() const {
   const std::shared_ptr<const FabricSnapshot> snapshot = impl_->fabric->snapshot();
@@ -279,35 +374,50 @@ Status PartitionCoordinator::start() {
     return listener.error();
   }
   impl_->listener = std::move(listener.value());
+  // A coordinator that does not start must not keep the port.
+  const auto refuse = [this](const Error& error) -> Status {
+    impl_->listener.close();
+    return error;
+  };
   if (impl_->options.persist && !impl_->options.state_path.empty()) {
     const Status configured = impl_->store.set_path(impl_->options.state_path);
     if (!configured.ok()) {
-      return configured;
+      return refuse(configured.error());
     }
     const Status loaded = impl_->fabric->load(impl_->store);
     if (!loaded.ok()) {
-      return loaded;
+      return refuse(loaded.error());
     }
   }
   const Result<CoordinatorEpoch> epoch = impl_->fabric->advance_coordinator_epoch();
   if (!epoch.ok()) {
-    return epoch.error();
+    return refuse(epoch.error());
   }
+  // The new epoch is durable before anybody sees it: a restart would otherwise
+  // hand the same one out again and accept traffic of this one.
+  const Status saved = impl_->persist_now();
+  if (!saved.ok()) {
+    return refuse(saved.error());
+  }
+
   impl_->running.store(true);
   impl_->stopping.store(false);
   impl_->accept_thread = std::thread([this]() {
     while (impl_->running.load()) {
       Result<TcpSocket> socket = impl_->listener.accept();
       if (!socket.ok()) {
-        if (!impl_->running.load()) {
+        if (!impl_->running.load() || !impl_->listener.valid()) {
           break;
         }
         // A failed accept on a healthy listener is a transient condition; the
-        // loop continues rather than tearing the coordinator down.
+        // loop continues rather than tearing the coordinator down, but not
+        // faster than the condition can pass.
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
         continue;
       }
-      auto session = std::make_shared<Session>(std::move(socket.value()), impl_->limits);
-      {
+      std::shared_ptr<Session> session;
+      try {
+        session = std::make_shared<Session>(std::move(socket.value()), impl_->limits);
         std::lock_guard<std::mutex> lock(impl_->sessions_mutex);
         // A finished session is joined and dropped, so the limit bounds the
         // sessions that are live rather than every session ever accepted.
@@ -321,54 +431,77 @@ Status PartitionCoordinator::start() {
             ++it;
           }
         }
-        if (impl_->sessions.size() >= impl_->limits.max_workers) {
+        std::size_t served = 0;
+        for (const std::shared_ptr<Session>& other : impl_->sessions) {
+          served += other->refused ? 0u : 1u;
+        }
+        session->refused = served >= impl_->limits.max_workers;
+        if (impl_->sessions.size() - served >= impl_->limits.max_workers) {
+          // Not even a refusal is kept for an unbounded number of peers.
           session->channel.close();
           continue;
         }
+        impl_->sessions.reserve(impl_->sessions.size() + 1);
+        session->thread = std::thread([this, session]() { impl_->serve_session(session); });
         impl_->sessions.push_back(session);
+      } catch (const std::exception&) {
+        // One connection that cannot be served does not end the coordinator.
+        if (session != nullptr) {
+          session->channel.close();
+        }
       }
-      std::thread thread([this, session]() {
-        while (impl_->running.load() && !session->closed.load()) {
-          Result<Frame> frame = session->channel.receive();
-          if (!frame.ok()) {
-            break;
-          }
-          const Status handled = impl_->handle_session_frame(*session, frame.value());
-          if (!handled.ok()) {
-            ErrorResponseMessage error;
-            error.code = handled.error().code;
-            error.message = handled.error().message;
-            error.detail = handled.error().detail;
-            error.sequence = frame.value().sequence;
-            Frame response;
-            response.type = MessageType::ErrorResponse;
-            response.flags = FrameFlag::Error | FrameFlag::Response;
-            response.coordinator_epoch = impl_->fabric->coordinator_epoch();
-            response.payload = pack_payload(error, impl_->limits);
-            (void)session->send(response);
-            if (handled.error().code == ErrorCode::ProtocolViolation ||
-                handled.error().code == ErrorCode::StaleWorker ||
-                handled.error().code == ErrorCode::Fenced) {
-              break;
-            }
-          }
-        }
-        session->closed.store(true);
-        session->channel.close();
-        impl_->fail_pending_queries(session, "the worker connection closed before answering");
-        if (session->worker_session) {
-          const WorkerId worker = session->worker;
-          const WorkerBootId boot = session->worker_boot;
-          (void)impl_->fabric->fence_worker(worker, boot, "worker connection closed");
-          impl_->abandon_worker(worker, boot,
-                                "worker incarnation disconnected before acknowledging");
-        }
-        session->finished.store(true);
-      });
-      session->thread = std::move(thread);
     }
   });
   return success();
+}
+
+void PartitionCoordinator::Impl::serve_session(const std::shared_ptr<Session>& session) {
+  try {
+    // A stopping coordinator ends the connection itself, once its peer has been
+    // told. Leaving here on its own would close it without that notice.
+    while (!session->closed.load()) {
+      Result<Frame> frame = session->channel.receive();
+      if (!frame.ok()) {
+        break;
+      }
+      const Status handled =
+          session->refused
+              ? failure(ErrorCode::LimitExceeded, "the coordinator serves no further session")
+              : handle_session_frame(*session, frame.value());
+      if (!handled.ok()) {
+        ErrorResponseMessage error;
+        error.code = handled.error().code;
+        error.message = handled.error().message;
+        error.detail = handled.error().detail;
+        error.sequence = frame.value().sequence;
+        Frame response;
+        response.type = MessageType::ErrorResponse;
+        response.flags = FrameFlag::Error | FrameFlag::Response;
+        response.coordinator_epoch = fabric->coordinator_epoch();
+        response.payload = pack_payload(error, limits);
+        (void)session->send(response);
+        if (session->refused || handled.error().code == ErrorCode::ProtocolViolation ||
+            handled.error().code == ErrorCode::StaleWorker ||
+            handled.error().code == ErrorCode::Fenced) {
+          break;
+        }
+      }
+    }
+  } catch (const std::exception&) {
+    // An exception ends this connection, never the process.
+  }
+  session->close();
+  try {
+    fail_pending_queries(session, "the worker connection closed before answering");
+    if (session->worker_session) {
+      const WorkerId worker = session->worker;
+      const WorkerBootId boot = session->worker_boot;
+      (void)fabric->fence_worker(worker, boot, "worker connection closed");
+      abandon_worker(worker, boot, "worker incarnation disconnected before acknowledging");
+    }
+  } catch (const std::exception&) {
+  }
+  session->finished.store(true);
 }
 
 Status PartitionCoordinator::stop() {
@@ -395,13 +528,13 @@ Status PartitionCoordinator::stop() {
       frame.flags = to_flags(FrameFlag::Final);
       frame.coordinator_epoch = impl_->fabric->coordinator_epoch();
       frame.payload = pack_payload(shutdown, impl_->limits);
-      (void)session->send(frame);
+      session->send_notice(frame);
     }
   }
-  // Give the workers a chance to observe the shutdown before the sockets close,
-  // then close every channel so no reader thread is left blocked.
+  // The notice was sent before the connections end; ending them wakes every
+  // reader and sender. Each session releases its own socket.
   for (const std::shared_ptr<Session>& session : sessions) {
-    session->channel.close();
+    session->channel.shutdown();
   }
   for (const std::shared_ptr<Session>& session : sessions) {
     if (session->thread.joinable()) {
@@ -430,8 +563,9 @@ Status PartitionCoordinator::stop() {
     }
   }
   impl_->dispatch_cv.notify_all();
-  (void)persist();
-  return impl_->fabric->close();
+  const Status saved = persist();
+  const Status closed = impl_->fabric->close();
+  return closed.ok() ? saved : closed;
 }
 
 void PartitionCoordinator::request_shutdown(std::string reason) {
@@ -459,8 +593,6 @@ Status PartitionCoordinator::publish_evidence(const WorkerId& worker,
                                               const WorkerBootId& worker_boot,
                                               const std::vector<BackendAccelerator>& devices,
                                               const std::vector<BackendLayout>& layouts) {
-  const Limits limits = impl_->limits;
-  (void)limits;
   const std::vector<WorkerRecord> records = workers();
   bool known = false;
   for (const WorkerRecord& record : records) {
@@ -493,26 +625,50 @@ Status PartitionCoordinator::publish_evidence(const WorkerId& worker,
       return report.error();
     }
   }
-  return success();
+  return impl_->persist_now();
 }
 
 Result<BackendLayout> PartitionCoordinator::Impl::resolve_and_query_layout(
     const WorkerId& worker, const WorkerBootId& worker_boot, const std::string& stable_key) {
   WorkerId resolved_worker = worker;
   WorkerBootId resolved_boot = worker_boot;
-  if (!resolved_worker.valid() || !resolved_boot.valid()) {
-    const Result<AcceleratorId> accelerator = fabric->accelerator_for_key(stable_key);
-    if (!accelerator.ok()) {
-      return accelerator.error();
-    }
-    const Result<WorkerRecord> owner_record = fabric->accelerator_worker(accelerator.value());
-    if (!owner_record.ok()) {
-      return owner_record.error();
-    }
-    resolved_worker = owner_record.value().id;
-    resolved_boot = owner_record.value().boot;
+  const Status resolved = resolve_owner(stable_key, resolved_worker, resolved_boot);
+  if (!resolved.ok()) {
+    return resolved.error();
   }
   return owner->query_worker_layout(resolved_worker, resolved_boot, stable_key);
+}
+
+Status PartitionCoordinator::Impl::resolve_owner(const std::string& stable_key, WorkerId& worker,
+                                                 WorkerBootId& worker_boot) {
+  if (worker.valid() && worker_boot.valid()) {
+    return success();
+  }
+  const Result<AcceleratorId> accelerator = fabric->accelerator_for_key(stable_key);
+  if (!accelerator.ok()) {
+    return accelerator.error();
+  }
+  const Result<WorkerRecord> owner_record = fabric->accelerator_worker(accelerator.value());
+  if (!owner_record.ok()) {
+    return owner_record.error();
+  }
+  worker = owner_record.value().id;
+  worker_boot = owner_record.value().boot;
+  return success();
+}
+
+Status PartitionCoordinator::Impl::check_owner(const AcceleratorId& accelerator,
+                                               const WorkerId& worker,
+                                               const WorkerBootId& worker_boot) const {
+  const Result<WorkerRecord> owner_record = fabric->accelerator_worker(accelerator);
+  if (!owner_record.ok()) {
+    return owner_record.error();
+  }
+  if (owner_record.value().id != worker || owner_record.value().boot != worker_boot) {
+    return failure(ErrorCode::StaleWorker, "another worker incarnation owns this device",
+                   worker_boot.hex());
+  }
+  return success();
 }
 
 Result<BackendLayout> PartitionCoordinator::query_worker_layout(const WorkerId& worker,
@@ -567,15 +723,28 @@ Result<BackendLayout> PartitionCoordinator::query_worker_layout(const WorkerId& 
 
 Result<ReconciliationReport> PartitionCoordinator::reconcile_via_worker(
     const WorkerId& worker, const WorkerBootId& worker_boot, std::string_view stable_key) {
-  Result<BackendLayout> layout = query_worker_layout(worker, worker_boot, stable_key);
-  if (!layout.ok()) {
-    return layout.error();
-  }
   const Result<AcceleratorId> accelerator = impl_->fabric->accelerator_for_key(stable_key);
   if (!accelerator.ok()) {
     return accelerator.error();
   }
-  return impl_->fabric->reconcile(accelerator.value(), layout.value());
+  const Status owned = impl_->check_owner(accelerator.value(), worker, worker_boot);
+  if (!owned.ok()) {
+    return owned.error();
+  }
+  for (;;) {
+    // A mutation that is registered or settled while the worker answers makes
+    // the answer older than the state; the worker is then asked again.
+    const std::uint64_t sequence = impl_->fabric->layout_sequence(accelerator.value());
+    Result<BackendLayout> layout = query_worker_layout(worker, worker_boot, stable_key);
+    if (!layout.ok()) {
+      return layout.error();
+    }
+    Result<ReconciliationReport> report =
+        impl_->fabric->reconcile_since(accelerator.value(), layout.value(), sequence);
+    if (report.ok() || report.error().code != ErrorCode::StaleEvidence) {
+      return report;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -592,6 +761,12 @@ Result<MutationOutcome> PartitionCoordinator::dispatch_mutation(
     return make_error(ErrorCode::StaleWorker,
                       "reservation is not bound to a worker incarnation");
   }
+  const Status owned = impl_->check_owner(reservation.value().accelerator,
+                                          reservation.value().worker,
+                                          reservation.value().worker_boot);
+  if (!owned.ok()) {
+    return owned.error();
+  }
   const Result<PartitionAttempt> registered =
       impl_->fabric->register_attempt(reservation_id, kind, reservation.value().worker,
                                       reservation.value().worker_boot);
@@ -599,6 +774,13 @@ Result<MutationOutcome> PartitionCoordinator::dispatch_mutation(
     return registered.error();
   }
   const PartitionAttempt attempt = registered.value();
+  // The attempt and the identities it uses are durable before the hardware can
+  // be changed, so that no restart hands them out a second time.
+  const Status recorded = impl_->persist_now();
+  if (!recorded.ok()) {
+    impl_->withdraw_attempt(attempt.id, "the attempt could not be recorded durably");
+    return recorded.error();
+  }
   MutationOutcome failed;
   failed.attempt = attempt.id;
   failed.reservation = reservation_id;
@@ -640,30 +822,15 @@ Result<MutationOutcome> PartitionCoordinator::dispatch_mutation(
     return failed;
   }
   request.stable_key = stable_key.value();
-  const Result<PartitionPlan> plan = impl_->fabric->plan_by_id(reservation.value().plan);
-  if (!plan.ok()) {
-    (void)impl_->fabric->mark_attempt_outcome_unknown(attempt.id, "plan behind the reservation "
-                                                                  "is gone");
-    failed.state = AttemptState::OutcomeUnknown;
-    failed.outcome_unknown = true;
-    failed.message = "plan behind the reservation is gone";
-    return failed;
-  }
-  if (kind == AttemptKind::CreatePartition || kind == AttemptKind::ReconfigureLayout) {
-    const std::size_t count = std::min(plan.value().planned_partitions.size(),
-                                       kind == AttemptKind::CreatePartition
-                                           ? reservation.value().partitions.size()
-                                           : plan.value().planned_partitions.size());
-    for (std::size_t index = 0; index < count; ++index) {
-      NativePartitionSpec spec;
-      spec.vendor_native_profile = plan.value().planned_partitions[index].vendor_native_profile;
-      spec.profile = plan.value().planned_partitions[index].profile;
-      spec.resources = plan.value().planned_partitions[index].resources;
-      if (kind == AttemptKind::CreatePartition) {
-        spec.logical_partition = reservation.value().partitions[index];
-      }
-      request.desired.push_back(std::move(spec));
+  for (std::size_t index = 0; index < attempt.desired.size(); ++index) {
+    NativePartitionSpec spec;
+    spec.vendor_native_profile = attempt.desired[index].vendor_native_profile;
+    spec.profile = attempt.desired[index].profile;
+    spec.resources = attempt.desired[index].resources;
+    if (kind == AttemptKind::CreatePartition) {
+      spec.logical_partition = attempt.partitions[index];
     }
+    request.desired.push_back(std::move(spec));
   }
   if (kind == AttemptKind::DestroyPartition || kind == AttemptKind::ReconfigureLayout) {
     for (const PartitionId partition_id : reservation.value().partitions) {
@@ -674,36 +841,48 @@ Result<MutationOutcome> PartitionCoordinator::dispatch_mutation(
     }
   }
 
-  auto waiter = std::make_shared<Impl::Waiting>();
-  waiter->attempt = attempt.id;
-  waiter->worker = reservation.value().worker;
-  waiter->worker_boot = reservation.value().worker_boot;
-  {
-    std::lock_guard<std::mutex> lock(impl_->dispatch_mutex);
-    if (impl_->waiting.size() >= impl_->limits.max_pending_attempts * 4) {
-      return make_error(ErrorCode::LimitExceeded, "too many in-flight dispatches");
-    }
-    impl_->waiting[attempt.id.value()] = waiter;
-  }
-
   MutationRequestMessage message;
   message.attempt = attempt.id;
   message.reservation = reservation_id;
   message.kind = kind;
   message.request = request;
+  Result<std::vector<std::uint8_t>> payload = try_pack_payload(message, impl_->limits);
+  if (!payload.ok()) {
+    impl_->withdraw_attempt(attempt.id, "the mutation request exceeds the protocol bounds");
+    return payload.error();
+  }
+
+  auto waiter = std::make_shared<Impl::Waiting>();
+  waiter->attempt = attempt.id;
+  waiter->worker = reservation.value().worker;
+  waiter->worker_boot = reservation.value().worker_boot;
+  bool admitted = false;
+  {
+    std::lock_guard<std::mutex> lock(impl_->dispatch_mutex);
+    if (impl_->waiting.size() < impl_->limits.max_pending_attempts * 4) {
+      impl_->waiting[attempt.id.value()] = waiter;
+      admitted = true;
+    }
+  }
+  if (!admitted) {
+    impl_->withdraw_attempt(attempt.id, "too many in-flight dispatches");
+    return make_error(ErrorCode::LimitExceeded, "too many in-flight dispatches");
+  }
+
   Frame frame;
   frame.type = MessageType::MutationRequest;
   frame.flags = to_flags(FrameFlag::Request);
   frame.coordinator_epoch = request.coordinator_epoch;
   frame.worker = request.worker;
   frame.worker_boot = request.worker_boot;
-  frame.payload = pack_payload(message, impl_->limits);
+  frame.payload = std::move(payload.value());
   const Status sent = session->send(frame);
   if (!sent.ok()) {
     (void)impl_->fabric->mark_attempt_outcome_unknown(attempt.id,
                                                       "dispatch failed: " +
                                                           to_string(sent.error()));
     std::lock_guard<std::mutex> lock(impl_->dispatch_mutex);
+    impl_->waiting.erase(attempt.id.value());
     waiter->settled = true;
     waiter->outcome.outcome_unknown = true;
     waiter->outcome.reconciliation_required = true;
@@ -760,9 +939,7 @@ Result<MutationOutcome> PartitionCoordinator::create_partitions(const PartitionR
                                              "dispatch failed before the mutation was applied");
     return outcome;
   }
-  if (impl_->options.persist) {
-    (void)persist();
-  }
+  impl_->note_unsaved(outcome.value());
   return outcome;
 }
 
@@ -778,9 +955,12 @@ Result<MutationOutcome> PartitionCoordinator::destroy_partition(const PartitionI
   }
   Result<MutationOutcome> outcome =
       dispatch_mutation(reservation.value().id, AttemptKind::DestroyPartition);
-  if (impl_->options.persist) {
-    (void)persist();
+  if (!outcome.ok()) {
+    (void)impl_->fabric->release_reservation(reservation.value().id,
+                                             "the destruction was never dispatched");
+    return outcome;
   }
+  impl_->note_unsaved(outcome.value());
   return outcome;
 }
 
@@ -800,23 +980,58 @@ Status PartitionCoordinator::Impl::handle_register(Session& session, const Frame
                    "registration arrived under a superseded coordinator epoch",
                    std::to_string(frame.coordinator_epoch.value()));
   }
-  session.worker = message.worker.id;
-  session.worker_boot = message.worker.boot;
-  session.backend = message.worker.backend;
-  session.worker_session = true;
-  WorkerRecord record = message.worker;
-  record.coordinator_epoch = frame.coordinator_epoch;
-  record.alive = true;
-  record.registered_at_ms = message.started_at_ms;
-  record.last_seen_ms = message.started_at_ms;
-  const Status noted = fabric->note_worker(record);
+  if (session.worker_session && (session.worker != message.worker.id ||
+                                 session.worker_boot != message.worker.boot)) {
+    return failure(ErrorCode::ProtocolViolation,
+                   "this connection already belongs to another worker incarnation");
+  }
+
   RegisterAckMessage ack;
   ack.epoch = fabric->coordinator_epoch();
-  if (!noted.ok()) {
-    ack.accepted = false;
-    ack.reason = to_string(noted.error());
-  } else {
-    ack.accepted = true;
+  std::vector<std::shared_ptr<Session>> superseded;
+  {
+    std::lock_guard<std::mutex> registration(registration_mutex);
+    Status admitted = success();
+    if (!session.worker_session &&
+        find_session(message.worker.id, message.worker.boot) != nullptr) {
+      admitted = failure(ErrorCode::AlreadyExists,
+                         "this worker incarnation is already connected");
+    } else {
+      WorkerRecord record = message.worker;
+      record.coordinator_epoch = frame.coordinator_epoch;
+      record.alive = true;
+      record.registered_at_ms = message.started_at_ms;
+      record.last_seen_ms = message.started_at_ms;
+      admitted = fabric->note_worker(record);
+    }
+    ack.accepted = admitted.ok();
+    if (!admitted.ok()) {
+      ack.reason = to_string(admitted.error());
+    } else {
+      // Only an admitted incarnation is bound to the connection: the end of a
+      // refused one must not touch the incarnation that is live.
+      std::lock_guard<std::mutex> lock(sessions_mutex);
+      session.worker = message.worker.id;
+      session.worker_boot = message.worker.boot;
+      session.backend = message.worker.backend;
+      session.worker_session = true;
+      for (const std::shared_ptr<Session>& other : sessions) {
+        if (other.get() != &session && other->worker_session &&
+            other->worker == session.worker && other->worker_boot != session.worker_boot) {
+          superseded.push_back(other);
+        }
+      }
+    }
+  }
+  for (const std::shared_ptr<Session>& other : superseded) {
+    // Whoever waits for the replaced incarnation is told now, and its
+    // connection ends, whether or not that process still answers.
+    other->closed.store(true);
+    other->channel.shutdown();
+    abandon_worker(other->worker, other->worker_boot,
+                   "worker incarnation was replaced before acknowledging");
+  }
+  if (ack.accepted) {
     for (const BackendAccelerator& device : message.devices) {
       const Result<AcceleratorId> registered = fabric->register_backend_accelerator(device);
       if (registered.ok()) {
@@ -826,15 +1041,13 @@ Status PartitionCoordinator::Impl::handle_register(Session& session, const Frame
                                       to_string(registered.error()));
       }
     }
+    const Status saved = persist_now();
+    if (!saved.ok()) {
+      ack.accepted = false;
+      ack.reason = "the registration could not be saved: " + to_string(saved.error());
+    }
   }
-  Frame response;
-  response.type = MessageType::RegisterAck;
-  response.flags = to_flags(FrameFlag::Response);
-  response.coordinator_epoch = ack.epoch;
-  response.worker = session.worker;
-  response.worker_boot = session.worker_boot;
-  response.payload = pack_payload(ack, limits);
-  return session.send(response);
+  return reply(session, MessageType::RegisterAck, ack);
 }
 
 Status PartitionCoordinator::Impl::handle_evidence(Session& session, const Frame& frame,
@@ -859,28 +1072,27 @@ Status PartitionCoordinator::Impl::handle_evidence(Session& session, const Frame
       ack.accelerators.push_back(id.value());
     }
   }
-  Frame response;
-  response.type = MessageType::EvidenceAck;
-  response.flags = to_flags(FrameFlag::Response);
-  response.coordinator_epoch = fabric->coordinator_epoch();
-  response.worker = session.worker;
-  response.worker_boot = session.worker_boot;
-  response.payload = pack_payload(ack, limits);
-  return session.send(response);
+  return reply(session, MessageType::EvidenceAck, ack);
 }
 
-Status PartitionCoordinator::Impl::handle_mutation_result(const Frame& frame) {
+Status PartitionCoordinator::Impl::handle_mutation_result(Session& session, const Frame& frame) {
   Result<MutationResultMessage> message = unpack_payload<MutationResultMessage>(
       frame.payload.data(), frame.payload.size(), limits);
   if (!message.ok()) {
-    return message.error();
+    // Nobody can tell which attempt this was about. Ending the connection
+    // classifies everything the worker still owes as unknown.
+    return failure(ErrorCode::ProtocolViolation, "mutation result cannot be decoded",
+                   to_string(message.error()));
   }
   const Result<PartitionAttempt> attempt = fabric->attempt(message.value().attempt);
   if (!attempt.ok()) {
     return attempt.error();
   }
-  if (!attempt.value().worker_boot.valid() ||
-      attempt.value().worker_boot != frame.worker_boot) {
+  // The connection proves who is speaking; the frame only claims it.
+  if (!session.worker_session || !attempt.value().worker_boot.valid() ||
+      attempt.value().worker != session.worker ||
+      attempt.value().worker_boot != session.worker_boot ||
+      frame.worker_boot != session.worker_boot) {
     return failure(ErrorCode::StaleWorker,
                    "mutation result arrived from a superseded worker incarnation",
                    frame.worker_boot.hex());
@@ -908,7 +1120,7 @@ Status PartitionCoordinator::Impl::handle_query(Session& session, const Frame& f
   response.kind = request.kind;
   switch (request.kind) {
     case QueryKind::Layout: {
-      response.found = !request.key.empty();
+      response.found = false;
       response.detail = "layout requests are answered by the worker that owns the hardware";
       break;
     }
@@ -917,7 +1129,7 @@ Status PartitionCoordinator::Impl::handle_query(Session& session, const Frame& f
       response.found = true;
       for (const AcceleratorView& view : snapshot->accelerators) {
         BackendAccelerator device;
-        device.stable_key = view.accelerator.identifiers.uuid;
+        device.stable_key = device_key(view.accelerator);
         device.backend = view.accelerator.backend;
         device.identifiers = view.accelerator.identifiers;
         device.physical_totals = view.accelerator.physical_totals;
@@ -963,14 +1175,7 @@ Status PartitionCoordinator::Impl::handle_query(Session& session, const Frame& f
     default:
       return failure(ErrorCode::InvalidRequest, "unknown query kind");
   }
-  Frame reply;
-  reply.type = MessageType::QueryResponse;
-  reply.flags = to_flags(FrameFlag::Response);
-  reply.coordinator_epoch = fabric->coordinator_epoch();
-  reply.worker = session.worker;
-  reply.worker_boot = session.worker_boot;
-  reply.payload = pack_payload(response, limits);
-  return session.send(reply);
+  return reply(session, MessageType::QueryResponse, response);
 }
 
 Status PartitionCoordinator::Impl::handle_command(Session& session, const Frame& frame,
@@ -982,12 +1187,7 @@ Status PartitionCoordinator::Impl::handle_command(Session& session, const Frame&
     response.accepted = false;
     response.code = ErrorCode::PolicyRejected;
     response.message = "administrative commands must be explicitly confirmed";
-    Frame reply;
-    reply.type = MessageType::CommandResponse;
-    reply.flags = to_flags(FrameFlag::Response);
-    reply.coordinator_epoch = response.coordinator_epoch;
-    reply.payload = pack_payload(response, limits);
-    return session.send(reply);
+    return reply(session, MessageType::CommandResponse, response);
   }
   switch (request.kind) {
     case CommandKind::InspectSnapshot: {
@@ -1001,7 +1201,7 @@ Status PartitionCoordinator::Impl::handle_command(Session& session, const Frame&
       response.accepted = true;
       for (const AcceleratorView& view : snapshot->accelerators) {
         BackendAccelerator device;
-        device.stable_key = view.accelerator.identifiers.uuid;
+        device.stable_key = device_key(view.accelerator);
         device.backend = view.accelerator.backend;
         device.identifiers = view.accelerator.identifiers;
         device.physical_totals = view.accelerator.physical_totals;
@@ -1043,21 +1243,16 @@ Status PartitionCoordinator::Impl::handle_command(Session& session, const Frame&
       break;
     }
     case CommandKind::PublishEvidence: {
-      Result<BackendLayout> layout =
-          resolve_and_query_layout(request.worker, request.worker_boot, request.stable_key);
-      if (!layout.ok()) {
-        response.code = layout.error().code;
-        response.message = to_string(layout.error());
-        break;
-      }
-      const Result<AcceleratorId> accelerator = fabric->accelerator_for_key(request.stable_key);
-      if (!accelerator.ok()) {
-        response.code = accelerator.error().code;
-        response.message = to_string(accelerator.error());
+      WorkerId resolved_worker = request.worker;
+      WorkerBootId resolved_boot = request.worker_boot;
+      const Status resolved = resolve_owner(request.stable_key, resolved_worker, resolved_boot);
+      if (!resolved.ok()) {
+        response.code = resolved.error().code;
+        response.message = to_string(resolved.error());
         break;
       }
       const Result<ReconciliationReport> report =
-          fabric->reconcile(accelerator.value(), layout.value());
+          owner->reconcile_via_worker(resolved_worker, resolved_boot, request.stable_key);
       response.accepted = report.ok();
       if (report.ok()) {
         response.matched = report.value().matched;
@@ -1153,7 +1348,6 @@ Status PartitionCoordinator::Impl::handle_command(Session& session, const Frame&
       response.verified_physically = outcome.value().verified_physically;
       response.partitions = outcome.value().partitions;
       response.generations = outcome.value().generations;
-      (void)persist_now();
       break;
     }
     case CommandKind::Destroy: {
@@ -1170,8 +1364,9 @@ Status PartitionCoordinator::Impl::handle_command(Session& session, const Frame&
       response.attempt = outcome.value().attempt;
       response.attempt_state = outcome.value().state;
       response.outcome_unknown = outcome.value().outcome_unknown;
+      response.verified_physically = outcome.value().verified_physically;
       response.partitions = outcome.value().partitions;
-      (void)persist_now();
+      response.generations = outcome.value().generations;
       break;
     }
     case CommandKind::Drain: {
@@ -1230,6 +1425,7 @@ Status PartitionCoordinator::Impl::handle_command(Session& session, const Frame&
     case CommandKind::AdvanceEpoch: {
       const Result<CoordinatorEpoch> epoch = fabric->advance_coordinator_epoch();
       response.accepted = epoch.ok();
+      response.code = epoch.ok() ? ErrorCode::Ok : epoch.error().code;
       response.coordinator_epoch = epoch.ok() ? epoch.value() : fabric->coordinator_epoch();
       response.message = epoch.ok() ? "epoch advanced" : to_string(epoch.error());
       break;
@@ -1246,8 +1442,6 @@ Status PartitionCoordinator::Impl::handle_command(Session& session, const Frame&
       // the acknowledgement of the command that ends the process.
       response.accepted = true;
       response.message = "coordinator will shut down after this acknowledgement";
-      pending_shutdown = true;
-      pending_shutdown_reason = request.reason.empty() ? "administrative shutdown" : request.reason;
       break;
     }
     default:
@@ -1255,12 +1449,19 @@ Status PartitionCoordinator::Impl::handle_command(Session& session, const Frame&
       response.message = "unsupported command";
       break;
   }
-  Frame reply;
-  reply.type = MessageType::CommandResponse;
-  reply.flags = to_flags(FrameFlag::Response);
-  reply.coordinator_epoch = fabric->coordinator_epoch();
-  reply.payload = pack_payload(response, limits);
-  return session.send(reply);
+  if (command_changes_durable_state(request.kind)) {
+    // Success is only reported for a change that survives a restart. Refused
+    // commands are saved as well: a failed mutation leaves records too.
+    const Status saved = persist_now();
+    if (!saved.ok()) {
+      if (response.accepted) {
+        response.accepted = false;
+        response.code = saved.error().code;
+      }
+      response.message = "in effect but not durable: " + to_string(saved.error());
+    }
+  }
+  return reply(session, MessageType::CommandResponse, response);
 }
 
 Status PartitionCoordinator::Impl::handle_session_frame(Session& session, const Frame& frame) {
@@ -1298,12 +1499,7 @@ Status PartitionCoordinator::Impl::handle_session_frame(Session& session, const 
           }
         }
       }
-      Frame response;
-      response.type = MessageType::HelloAck;
-      response.flags = to_flags(FrameFlag::Response);
-      response.coordinator_epoch = ack.epoch;
-      response.payload = pack_payload(ack, limits);
-      return session.send(response);
+      return reply(session, MessageType::HelloAck, ack);
     }
     case MessageType::RegisterWorker: {
       Result<RegisterWorkerMessage> message = unpack_payload<RegisterWorkerMessage>(
@@ -1322,12 +1518,15 @@ Status PartitionCoordinator::Impl::handle_session_frame(Session& session, const 
       return handle_evidence(session, frame, message.value());
     }
     case MessageType::MutationResult:
-      return handle_mutation_result(frame);
+      return handle_mutation_result(session, frame);
     case MessageType::QueryResponse: {
       Result<QueryResponseMessage> response = unpack_payload<QueryResponseMessage>(
           frame.payload.data(), frame.payload.size(), limits);
       if (!response.ok()) {
-        return response.error();
+        // The caller that waits for this answer would wait for ever on a
+        // connection that stays open.
+        return failure(ErrorCode::ProtocolViolation, "query response cannot be decoded",
+                       to_string(response.error()));
       }
       {
         std::lock_guard<std::mutex> lock(dispatch_mutex);
@@ -1356,10 +1555,10 @@ Status PartitionCoordinator::Impl::handle_session_frame(Session& session, const 
         return request.error();
       }
       const Status handled = handle_command(session, frame, request.value());
-      if (handled.ok() && pending_shutdown) {
-        const std::string reason = pending_shutdown_reason;
-        pending_shutdown = false;
-        owner->request_shutdown(reason);
+      if (request.value().kind == CommandKind::ShutdownCoordinator && request.value().confirmed) {
+        // The command was accepted; that its sender is gone does not revoke it.
+        owner->request_shutdown(request.value().reason.empty() ? "administrative shutdown"
+                                                               : request.value().reason);
       }
       return handled;
     }
@@ -1374,14 +1573,7 @@ Status PartitionCoordinator::Impl::handle_session_frame(Session& session, const 
         HeartbeatAckMessage ack;
         ack.epoch = fabric->coordinator_epoch();
         ack.received_at_ms = heartbeat.value().sent_at_ms;
-        Frame response;
-        response.type = MessageType::HeartbeatAck;
-        response.flags = to_flags(FrameFlag::Response);
-        response.coordinator_epoch = ack.epoch;
-        response.worker = session.worker;
-        response.worker_boot = session.worker_boot;
-        response.payload = pack_payload(ack, limits);
-        return session.send(response);
+        return reply(session, MessageType::HeartbeatAck, ack);
       }
       return success();
     }
@@ -1423,7 +1615,11 @@ Status PartitionCoordinator::Impl::handle_session_frame(Session& session, const 
 
 Status PartitionCoordinator::fence_worker(const WorkerId& worker, const WorkerBootId& boot,
                                           std::string reason) {
+  // Authority ends here first; the notice only tells the worker about it and
+  // must not be able to delay it.
   const std::shared_ptr<Session> session = impl_->find_session(worker, boot);
+  const Status fenced = impl_->fabric->fence_worker(worker, boot, reason);
+  impl_->abandon_worker(worker, boot, "worker incarnation was fenced: " + reason);
   if (session != nullptr) {
     FenceMessage fence;
     fence.worker = worker;
@@ -1437,10 +1633,8 @@ Status PartitionCoordinator::fence_worker(const WorkerId& worker, const WorkerBo
     frame.worker = worker;
     frame.worker_boot = boot;
     frame.payload = pack_payload(fence, impl_->limits);
-    (void)session->send(frame);
+    session->send_notice(frame);
   }
-  const Status fenced = impl_->fabric->fence_worker(worker, boot, reason);
-  impl_->abandon_worker(worker, boot, "worker incarnation was fenced: " + reason);
   return fenced;
 }
 

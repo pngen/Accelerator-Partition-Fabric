@@ -12,10 +12,13 @@
 #include "apf/process.hpp"
 #include "apf/version.hpp"
 
+#include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -60,6 +63,15 @@ void usage() {
       "  fence --worker N --boot HEX | advance-epoch | persist | shutdown\n");
 }
 
+/// Options that take a value. A misspelt option must not be ignored: the
+/// command would act on a default instead of what was asked for.
+const std::set<std::string>& valued_options() {
+  static const std::set<std::string> names = {
+      "coordinator", "state", "device",      "memory-gib",  "profile", "count", "accelerator",
+      "key",         "worker", "boot",       "plan",        "reservation", "partition", "reason"};
+  return names;
+}
+
 apf::Result<Options> parse(int argc, char** argv) {
   Options options;
   for (int index = 1; index < argc; ++index) {
@@ -87,11 +99,29 @@ apf::Result<Options> parse(int argc, char** argv) {
         options.flags[name] = "1";
         continue;
       }
+      if (valued_options().count(name) == 0) {
+        return apf::make_error(apf::ErrorCode::InvalidArgument, "unknown option", argument);
+      }
       if (index + 1 >= argc) {
         return apf::make_error(apf::ErrorCode::InvalidArgument, "option requires a value",
                                argument);
       }
-      options.flags[name] = argv[++index];
+      const std::string value = argv[++index];
+      if (name == "memory-gib" || name == "count" || name == "accelerator" || name == "worker" ||
+          name == "plan" || name == "reservation" || name == "partition") {
+        // Whole decimal numbers only; anything else is an error, never a default.
+        std::uint64_t parsed = 0;
+        const std::from_chars_result result =
+            std::from_chars(value.data(), value.data() + value.size(), parsed);
+        if (value.empty() || result.ec != std::errc{} ||
+            result.ptr != value.data() + value.size() ||
+            (name == "count" && parsed > UINT32_MAX) ||
+            (name == "memory-gib" && (parsed < 8 || parsed > (1u << 20)))) {
+          return apf::make_error(apf::ErrorCode::InvalidArgument,
+                                 "option requires a number in its range", argument + " " + value);
+        }
+      }
+      options.flags[name] = value;
       continue;
     }
     if (options.command.empty()) {
@@ -133,13 +163,9 @@ std::uint64_t number(const Options& options, const std::string& name, std::uint6
   if (text.empty()) {
     return fallback;
   }
+  // The options were checked when they were parsed.
   std::uint64_t value = 0;
-  for (const char ch : text) {
-    if (ch < '0' || ch > '9') {
-      return fallback;
-    }
-    value = value * 10 + static_cast<std::uint64_t>(ch - '0');
-  }
+  (void)std::from_chars(text.data(), text.data() + text.size(), value);
   return value;
 }
 
@@ -278,6 +304,11 @@ apf::Result<std::unique_ptr<apf::PartitionFabric>> load_local(const Options& opt
   fabric_options.limits = apf::default_limits();
   auto fabric = std::make_unique<apf::PartitionFabric>(fabric_options);
   if (!options.state_path.empty()) {
+    if (!apf::file_exists(options.state_path)) {
+      // Inspecting nothing is not the same as inspecting an empty state.
+      return apf::make_error(apf::ErrorCode::NotFound, "state file does not exist",
+                             options.state_path);
+    }
     apf::PersistenceStore store;
     const apf::Status configured = store.set_path(options.state_path);
     if (!configured.ok()) {
@@ -289,15 +320,6 @@ apf::Result<std::unique_ptr<apf::PartitionFabric>> load_local(const Options& opt
     }
   }
   return fabric;
-}
-
-int render_snapshot_text(const std::string& text, const Options& options) {
-  if (options.verbose) {
-    std::printf("%s", text.c_str());
-    return 0;
-  }
-  std::printf("%s", text.c_str());
-  return 0;
 }
 
 int run_remote(const Options& options, const std::string& command);
@@ -431,7 +453,14 @@ int main(int argc, char** argv) {
       std::printf("no accelerators are registered\n");
       return 0;
     }
+    const std::uint64_t selected = number(options, "accelerator", 0);
+    if (selected != 0) {
+      request.selector.allowed = {apf::AcceleratorId::from_value(selected)};
+    }
     for (const apf::AcceleratorId& id : ids) {
+      if (!request.selector.admits(id)) {
+        continue;
+      }
       const apf::Result<apf::FragmentationReport> analysis =
           fabric.value()->analyze_fragmentation(id, request);
       if (!analysis.ok()) {
@@ -547,6 +576,10 @@ int run_remote(const Options& options, const std::string& command) {
     if (!response.ok()) {
       return report(response.error());
     }
+    if (!response.value().accepted) {
+      std::fprintf(stderr, "error: %s\n", response.value().message.c_str());
+      return 1;
+    }
     std::printf("device_present=%d partitions=%zu detail=%s\n",
                 response.value().layout.device_present ? 1 : 0,
                 response.value().layout.partitions.size(), response.value().layout.detail.c_str());
@@ -572,6 +605,10 @@ int run_remote(const Options& options, const std::string& command) {
     const apf::Result<apf::CommandResponseMessage> response = client.value()->plan(request);
     if (!response.ok()) {
       return report(response.error());
+    }
+    if (!response.value().accepted) {
+      std::fprintf(stderr, "error: %s\n", response.value().message.c_str());
+      return 1;
     }
     std::printf("outcome=%s message=%s\n", apf::to_string(response.value().plan_outcome),
                 response.value().message.c_str());

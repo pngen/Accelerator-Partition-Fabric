@@ -1,5 +1,7 @@
 #include "apf/backend.hpp"
 
+#include "apf/codec.hpp"
+
 #include <algorithm>
 #include <set>
 
@@ -14,6 +16,9 @@ Status validate_backend_accelerator(const BackendAccelerator& accelerator, const
   if (accelerator.stable_key.size() > limits.max_metadata_bytes) {
     return failure(ErrorCode::LimitExceeded, "backend accelerator key is too long",
                    accelerator.stable_key);
+  }
+  if (!is_valid_utf8(accelerator.stable_key)) {
+    return failure(ErrorCode::InvalidArgument, "backend accelerator key is not valid UTF-8");
   }
   if (accelerator.backend.empty() || accelerator.backend.size() > limits.max_metadata_bytes) {
     return failure(ErrorCode::InvalidArgument, "backend reported an accelerator without a backend");
@@ -100,6 +105,18 @@ Status validate_backend_layout(const BackendLayout& layout, const Limits& limits
     }
     if (partition.native_id.size() > limits.max_native_id_bytes) {
       return failure(ErrorCode::LimitExceeded, "native partition identity is too long",
+                     layout.stable_key);
+    }
+    if (partition.instance_uuid.size() > limits.max_metadata_bytes ||
+        partition.vendor_native_profile.size() > limits.max_metadata_bytes ||
+        partition.isolation_domain.size() > limits.max_metadata_bytes) {
+      return failure(ErrorCode::LimitExceeded, "native partition metadata is too long",
+                     layout.stable_key);
+    }
+    if (!is_valid_utf8(partition.native_id) || !is_valid_utf8(partition.instance_uuid) ||
+        !is_valid_utf8(partition.vendor_native_profile) ||
+        !is_valid_utf8(partition.isolation_domain)) {
+      return failure(ErrorCode::InvalidArgument, "native partition metadata is not valid UTF-8",
                      layout.stable_key);
     }
     if (!native_ids.insert(partition.native_id).second) {

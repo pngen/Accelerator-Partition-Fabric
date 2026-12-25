@@ -49,6 +49,9 @@ class TcpSocket {
   void close() noexcept;
   void shutdown_both() noexcept;
   void set_nodelay(bool enabled) noexcept;
+  /// Bounds how long one send may wait for a peer that does not read. Used only
+  /// for a last notice on a connection that is being given up.
+  void set_send_timeout(std::uint32_t milliseconds) noexcept;
 
   /// Sends the whole buffer or fails.
   Status send_all(const std::uint8_t* data, std::size_t size);

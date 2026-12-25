@@ -4,6 +4,13 @@
 
 namespace apf {
 
+bool assignment_conflict(const FabricState& state, const PartitionId& partition,
+                         bool exclusive) noexcept {
+  return std::any_of(state.assignments.begin(), state.assignments.end(), [&](const auto& entry) {
+    return entry.second.partition == partition && (exclusive || entry.second.exclusive);
+  });
+}
+
 AdmissionProbe evaluate_admission(const FabricState& state, const WorkloadRequirement& requirement,
                                   std::uint64_t now_ms) {
   AdmissionProbe probe;
@@ -15,9 +22,9 @@ AdmissionProbe evaluate_admission(const FabricState& state, const WorkloadRequir
     return probe;
   }
 
-  const std::uint64_t freshness_window = requirement.required_freshness_ms != 0
-                                             ? requirement.required_freshness_ms
-                                             : state.policy.max_evidence_age_ms;
+  const std::uint64_t freshness_window =
+      evidence_window_ms(state.policy.max_evidence_age_ms, requirement.required_freshness_ms);
+  const bool exclusive = requirement.exclusive || state.policy.exclusive_by_default;
 
   AdmissionOutcome deferred = AdmissionOutcome::RejectedNoCandidatePartition;
   bool saw_draining = false;
@@ -50,6 +57,18 @@ AdmissionProbe evaluate_admission(const FabricState& state, const WorkloadRequir
     if (record.state != PartitionState::Active) {
       continue;
     }
+    if (record.accelerator_generation != accelerator->generation) {
+      saw_revalidation = true;
+      continue;
+    }
+    if (!accelerator->evidence.is_observed()) {
+      saw_stale = true;
+      continue;
+    }
+    if (!accelerator->is_governable_at(now_ms, false)) {
+      saw_device = true;
+      continue;
+    }
     ++probe.candidates_considered;
 
     if (!requirement.backend.empty() && requirement.backend != accelerator->backend) {
@@ -75,31 +94,21 @@ AdmissionProbe evaluate_admission(const FabricState& state, const WorkloadRequir
       saw_resources = true;
       continue;
     }
-    if (!requirement.isolation.required.is_subset_of(record.isolation.guarantees)) {
+    if (!requirement.isolation.required.is_subset_of(record.isolation.guarantees) ||
+        !state.policy.minimum_isolation.required.is_subset_of(record.isolation.guarantees)) {
       saw_isolation = true;
       continue;
     }
-    if (!accelerator->capability.declares_supported()) {
+    if (!accelerator->capability.declares_supported() ||
+        !accelerator->capability.supports_profile(record.profile)) {
       saw_capability = true;
       continue;
     }
-    if (requirement.exclusive) {
-      bool occupied = false;
-      for (const auto& assignment_entry : state.assignments) {
-        if (assignment_entry.second.partition == record.id) {
-          occupied = true;
-          break;
-        }
-      }
-      if (occupied) {
-        saw_exclusive = true;
-        continue;
-      }
+    if (assignment_conflict(state, record.id, exclusive)) {
+      saw_exclusive = true;
+      continue;
     }
-    const bool fresh = now_ms <= record.evidence.observed_at_ms ||
-                       (now_ms - record.evidence.observed_at_ms) <=
-                           (freshness_window == 0 ? record.evidence.ttl_ms : freshness_window);
-    if (!record.evidence.is_observed() || !fresh) {
+    if (!evidence_current(record.evidence, now_ms, freshness_window)) {
       saw_stale = true;
       continue;
     }

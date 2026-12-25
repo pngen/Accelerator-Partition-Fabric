@@ -10,6 +10,7 @@
 #include "apf/version.hpp"
 #include "apf/worker.hpp"
 
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -39,6 +40,13 @@ void usage() {
       "\n"
       "Prints APF-WORKER-READY <id> <boot> once registered, then serves until the\n"
       "coordinator shuts down or the process is killed.\n");
+}
+
+/// Whole decimal numbers only; anything else is an error, never a default.
+bool parse_number(const std::string& text, std::uint64_t& out) {
+  const std::from_chars_result result =
+      std::from_chars(text.data(), text.data() + text.size(), out);
+  return result.ec == std::errc{} && result.ptr == text.data() + text.size() && !text.empty();
 }
 
 }  // namespace
@@ -80,13 +88,22 @@ int main(int argc, char** argv) {
     } else if (argument == "--device") {
       device_key = value;
     } else if (argument == "--memory-gib") {
-      memory_gib = std::strtoull(value.c_str(), nullptr, 10);
+      // The profile ladder needs at least one GiB for each of its eight slices.
+      if (!parse_number(value, memory_gib) || memory_gib < 8 || memory_gib > (1u << 20)) {
+        std::fprintf(stderr, "error: --memory-gib must be a number from 8 to 1048576\n");
+        return 2;
+      }
     } else if (argument == "--device-state") {
       options.device_state_path = value;
     } else if (argument == "--ready-file") {
       ready_file = value;
     } else if (argument == "--worker-id") {
-      options.worker_id = apf::WorkerId::from_value(std::strtoull(value.c_str(), nullptr, 10));
+      std::uint64_t worker_id = 0;
+      if (!parse_number(value, worker_id) || worker_id == 0) {
+        std::fprintf(stderr, "error: --worker-id must be a positive number\n");
+        return 2;
+      }
+      options.worker_id = apf::WorkerId::from_value(worker_id);
     } else if (argument == "--boot-hex") {
       const apf::Result<apf::WorkerBootId> boot = apf::WorkerBootId::parse_hex(value);
       if (!boot.ok()) {

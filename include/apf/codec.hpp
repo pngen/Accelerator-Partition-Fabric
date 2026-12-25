@@ -127,6 +127,10 @@ class ByteReader {
 /// surrogates.
 bool is_valid_utf8(std::string_view text) noexcept;
 
+/// Diagnostic text cut to a bound at a character boundary. Bytes that are not
+/// valid UTF-8 are replaced, so the result can always be encoded.
+std::string bounded_text(std::string_view text, std::size_t max_len);
+
 namespace codec {
 
 // --- primitive model encoders shared by persistence and the wire protocol ----

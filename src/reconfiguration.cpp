@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <map>
 
 namespace apf {
 namespace {
@@ -79,8 +80,8 @@ PartitionPlan build_reconfiguration_plan(FabricState& state, const AcceleratorId
   plan.binding.capability_generation = accelerator->capability.generation;
   plan.binding.topology_generation = accelerator->topology_generation;
   plan.binding.evidence_generation = accelerator->evidence.generation;
-  const std::uint64_t window = context.max_evidence_age_ms != 0 ? context.max_evidence_age_ms
-                                                                : state.policy.max_evidence_age_ms;
+  const std::uint64_t window =
+      evidence_window_ms(state.policy.max_evidence_age_ms, context.max_evidence_age_ms);
   plan.binding.valid_until_ms = window == 0 ? 0 : now_ms + window;
 
   if (desired.empty()) {
@@ -126,9 +127,28 @@ PartitionPlan build_reconfiguration_plan(FabricState& state, const AcceleratorId
     return plan;
   }
 
+  if (!context.isolation.required.is_subset_of(accelerator->capability.isolation) ||
+      !state.policy.minimum_isolation.required.is_subset_of(accelerator->capability.isolation)) {
+    plan.outcome = PlanOutcome::IsolationUnsatisfied;
+    plan.explanation.add(ExplanationCode::RejectedIsolation, accelerator_id.str(),
+                         "device cannot provide the required isolation properties");
+    plan.explanation.set_summary("reconfiguration rejected: isolation cannot be satisfied");
+    return plan;
+  }
+  if (state.policy.max_reconfiguration_downtime_ms != 0 &&
+      accelerator->capability.reconfiguration_estimate_ms >
+          state.policy.max_reconfiguration_downtime_ms) {
+    plan.outcome = PlanOutcome::PolicyRejected;
+    plan.explanation.add(ExplanationCode::RejectedDowntimeExceeded, accelerator_id.str(),
+                         "published downtime exceeds what policy allows");
+    plan.explanation.set_summary("reconfiguration rejected: policy bounds the downtime");
+    return plan;
+  }
+
   std::uint32_t compute_slices = 0;
   std::uint32_t memory_slices = 0;
-  for (const PlannedPartition& planned : desired) {
+  std::map<std::uint64_t, std::uint32_t> instances;
+  for (PlannedPartition& planned : plan.planned_partitions) {
     const PartitionProfile* profile = state.find_profile(planned.profile);
     if (profile == nullptr) {
       plan.outcome = PlanOutcome::CapabilityUnknown;
@@ -154,6 +174,35 @@ PartitionPlan build_reconfiguration_plan(FabricState& state, const AcceleratorId
       plan.explanation.set_summary("reconfiguration rejected: profile backend mismatch");
       return plan;
     }
+    // A profile decides what a partition of it owns. A target that claims
+    // something else could never be verified or accounted for.
+    if ((!planned.resources.empty() && !(planned.resources == profile->resources)) ||
+        (!planned.vendor_native_profile.empty() &&
+         planned.vendor_native_profile != profile->vendor_native)) {
+      plan.outcome = PlanOutcome::InvalidRequest;
+      plan.explanation.add(ExplanationCode::CandidateRejected, accelerator_id.str(),
+                           "target layout disagrees with the profile it names: " + profile->name);
+      plan.explanation.set_summary("reconfiguration rejected: target does not match its profile");
+      return plan;
+    }
+    planned.resources = profile->resources;
+    planned.vendor_native_profile = profile->vendor_native;
+    planned.profile_generation = profile->generation;
+    const std::uint32_t count = ++instances[profile->id.value()];
+    const ProfileCombinationRule* rule = accelerator->capability.find_rule(profile->id);
+    if ((profile->max_multiplicity > 0 && count > profile->max_multiplicity) ||
+        (rule != nullptr && rule->max_instances > 0 && count > rule->max_instances) ||
+        (rule != nullptr && rule->requires_exclusive_device && desired.size() > 1) ||
+        (state.policy.max_instances_per_profile > 0 &&
+         count > state.policy.max_instances_per_profile)) {
+      plan.outcome = PlanOutcome::PolicyRejected;
+      plan.explanation.add(ExplanationCode::RejectedIncompatibleProfileCombination,
+                           accelerator_id.str(),
+                           "target layout holds more instances of a profile than allowed: " +
+                               profile->name);
+      plan.explanation.set_summary("reconfiguration rejected: too many instances of a profile");
+      return plan;
+    }
     if (compute_slices > std::numeric_limits<std::uint32_t>::max() - profile->compute_slice_count ||
         memory_slices > std::numeric_limits<std::uint32_t>::max() - profile->memory_slice_count) {
       plan.outcome = PlanOutcome::LimitExceeded;
@@ -165,7 +214,7 @@ PartitionPlan build_reconfiguration_plan(FabricState& state, const AcceleratorId
     compute_slices += profile->compute_slice_count;
     memory_slices += profile->memory_slice_count;
   }
-  if (desired_conflicts(state, desired)) {
+  if (desired_conflicts(state, plan.planned_partitions)) {
     plan.outcome = PlanOutcome::Fragmented;
     plan.explanation.add(ExplanationCode::RejectedIncompatibleProfileCombination,
                          accelerator_id.str(),
@@ -196,7 +245,7 @@ PartitionPlan build_reconfiguration_plan(FabricState& state, const AcceleratorId
   }
 
   ResourceVector target;
-  const Status accumulated = accumulate(desired, target);
+  const Status accumulated = accumulate(plan.planned_partitions, target);
   if (!accumulated.ok()) {
     plan.outcome = PlanOutcome::LimitExceeded;
     plan.explanation.add(ExplanationCode::RejectedLimit, accelerator_id.str(),
@@ -227,12 +276,19 @@ PartitionPlan build_reconfiguration_plan(FabricState& state, const AcceleratorId
   std::vector<PartitionId> existing;
   for (const auto& entry : state.partitions) {
     const PartitionRecord& record = entry.second;
-    if (record.accelerator != accelerator_id || is_terminal_state(record.state) ||
-        record.state == PartitionState::Unpartitioned) {
+    if (record.accelerator != accelerator_id || !occupies_device(record.state)) {
       continue;
     }
     existing.push_back(record.id);
     plan.binding.layout.emplace_back(record.id, record.generation);
+  }
+  if (existing.size() + desired.size() > state.policy.max_partition_mutations_per_plan) {
+    plan.outcome = PlanOutcome::PolicyRejected;
+    plan.explanation.add(ExplanationCode::RejectedPolicy, accelerator_id.str(),
+                         "plan needs more partition mutations than policy allows",
+                         static_cast<std::int64_t>(existing.size() + desired.size()));
+    plan.explanation.set_summary("reconfiguration rejected: too many partition mutations");
+    return plan;
   }
   std::sort(existing.begin(), existing.end());
 

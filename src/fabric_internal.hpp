@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,12 @@ struct FabricState {
   /// accelerator id -> the worker incarnation that published its evidence.
   /// Live binding only: a worker incarnation never survives a restart.
   std::map<std::uint64_t, WorkerRecord> accelerator_owner;
+  /// worker id -> every boot identity that lost its authority. Fencing is
+  /// permanent, also for an incarnation the registry has already replaced.
+  std::map<std::uint64_t, std::set<std::uint64_t>> fenced_boots;
+  /// accelerator id -> how often its physical layout may have changed: an
+  /// observation is only applied over the state it was requested in.
+  std::map<std::uint64_t, std::uint64_t> layout_sequence;
 
   EvidenceGeneration evidence_generation{EvidenceGeneration::first()};
   std::deque<FabricEvent> events;
@@ -149,6 +156,23 @@ Status apply_capacity_transition(CapacityLedger& ledger, PartitionRecord& record
 /// Validates a lifecycle transition and applies its capacity consequence.
 Status transition_partition(FabricState& state, PartitionRecord& record, PartitionState to,
                             std::string reason);
+
+/// True for every state in which a record stands for a partition that exists,
+/// may exist or is about to exist on the device.
+bool occupies_device(PartitionState state) noexcept;
+
+/// How old evidence may be: the policy bound, which a caller can tighten but
+/// not loosen. Zero means that only the evidence's own lifetime counts.
+std::uint64_t evidence_window_ms(std::uint64_t policy_ms, std::uint64_t requested_ms) noexcept;
+
+/// Fresh by its own lifetime and not older than the window.
+bool evidence_current(const EvidenceStamp& evidence, std::uint64_t now_ms,
+                      std::uint64_t window_ms) noexcept;
+
+/// True when the partition hosts an assignment that rules out another one:
+/// either side of an exclusive assignment excludes every other.
+bool assignment_conflict(const FabricState& state, const PartitionId& partition,
+                         bool exclusive) noexcept;
 
 /// True when the plan binding still matches the live state and has not expired.
 Status validate_plan_binding(const FabricState& state, const PartitionPlan& plan,

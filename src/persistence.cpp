@@ -233,7 +233,11 @@ Result<std::vector<std::uint8_t>> PersistenceStore::encode(const DurableState& s
   if (!valid.ok()) {
     return valid.error();
   }
-  ByteWriter writer(&limits, 4096);
+  // The container has its own bound: a state of many records is larger than one
+  // protocol frame may be.
+  Limits container = limits;
+  container.max_frame_bytes = static_cast<std::size_t>(kMaxPayloadBytes);
+  ByteWriter writer(&container, 4096);
   writer.u32(state.format_version);
   writer.u64(state.state_generation.value());
   writer.u64(state.coordinator_epoch.value());
@@ -346,7 +350,8 @@ Result<DurableState> PersistenceStore::decode(const std::uint8_t* bytes, std::si
   state.policy_generation = PolicyGeneration::from_value(reader.u64());
   state.next_identity = reader.u64();
   state.saved_at_ms = reader.u64();
-  state.instance_id = reader.text(limits.max_name_bytes);
+  const std::size_t text_bound = std::max<std::size_t>(256, limits.max_metadata_bytes);
+  state.instance_id = reader.text(text_bound);
   state.policy = codec::decode_policy(reader);
   const std::size_t record_bound = limits.max_persisted_records;
   state.profiles = reader.list<PartitionProfile>(record_bound, 8, [](ByteReader& inner) {
@@ -356,10 +361,11 @@ Result<DurableState> PersistenceStore::decode(const std::uint8_t* bytes, std::si
     return codec::decode_accelerator(inner);
   });
   state.accelerator_keys =
-      reader.list<std::pair<AcceleratorId, std::string>>(record_bound, 8, [](ByteReader& inner) {
-        const AcceleratorId id = AcceleratorId::from_value(inner.u64());
-        return std::make_pair(id, inner.text(256));
-      });
+      reader.list<std::pair<AcceleratorId, std::string>>(
+          record_bound, 8, [text_bound](ByteReader& inner) {
+            const AcceleratorId id = AcceleratorId::from_value(inner.u64());
+            return std::make_pair(id, inner.text(text_bound));
+          });
   state.ledgers = reader.list<std::pair<AcceleratorId, CapacityLedger>>(
       record_bound, 8, [](ByteReader& inner) {
         const AcceleratorId id = AcceleratorId::from_value(inner.u64());

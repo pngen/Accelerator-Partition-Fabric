@@ -479,7 +479,7 @@ Test commands run plainly. No timeouts are configured, and no test is hidden
 behind forced termination: intentional process kill is used only where process
 death is the scenario under test.
 
-* `apf_tests` - 61 unit, property, concurrency and adversarial tests in one
+* `apf_tests` - 126 unit, property, concurrency, adversarial and contract tests in one
   deterministic binary: identities and generations, lifecycle, accounting,
   profiles and capability, planning and fragmentation, reservation, verified
   execution, admission and drain, reconfiguration, reconciliation, persistence
@@ -596,11 +596,11 @@ All results below were produced by the repository as committed, on Windows 11
 
 | Claim | Evidence |
 | --- | --- |
-| Release test suite | `apf_tests`: 61 passed, 0 failed |
-| Multiprocess suite | `apf_mp_tests`: 4 passed, 0 failed, no orphan processes |
-| Debug test suite | `build-debug`: 61 passed, 0 failed; multiprocess 4 passed, 0 failed |
+| Release test suite | `apf_tests`: 126 passed, 0 failed |
+| Multiprocess suite | `apf_mp_tests`: 6 passed, 0 failed, no orphan processes |
+| Debug test suite | `build-debug`: 126 passed, 0 failed; multiprocess 6 passed, 0 failed |
 | Strict warnings | `/W4 /WX` (and `-Wall -Wextra -Wpedantic ... -Werror` elsewhere) on every first-party target, zero warnings |
-| AddressSanitizer | `-DAPF_ENABLE_ASAN=ON` (`/fsanitize=address /Oy-`): 61 passed, 0 failed; multiprocess 4 passed, 0 failed; no sanitizer report |
+| AddressSanitizer | `-DAPF_ENABLE_ASAN=ON` (`/fsanitize=address /Oy-`): 126 passed, 0 failed; multiprocess 6 passed, 0 failed; no sanitizer report |
 | CMake package | `cmake --install` to a prefix outside the source tree, then `find_package` from an independent project |
 | Downstream consumer | Built from the install prefix only, runs to completion |
 | Real accelerator discovery | NVIDIA GeForce RTX 5090, UUID `GPU-d1056bb6-4fec-2891-83f2-3a24fc70276b`, driver 616.92, compute capability 12.0, 32607 MiB |

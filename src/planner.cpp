@@ -169,7 +169,7 @@ bool profile_conflicts_with_resident(const FabricState& state, const Accelerator
     if (record.accelerator != accelerator.id) {
       continue;
     }
-    if (is_terminal_state(record.state)) {
+    if (!occupies_device(record.state)) {
       continue;
     }
     if (record.profile == profile.id) {
@@ -207,7 +207,7 @@ std::uint32_t used_slices(const FabricState& state, const AcceleratorId& acceler
   std::uint32_t total = 0;
   for (const auto& entry : state.partitions) {
     const PartitionRecord& record = entry.second;
-    if (record.accelerator != accelerator || is_terminal_state(record.state)) {
+    if (record.accelerator != accelerator || !occupies_device(record.state)) {
       continue;
     }
     const PartitionProfile* profile = state.find_profile(record.profile);
@@ -526,8 +526,8 @@ PartitionPlan build_plan(FabricState& state, const PartitionRequest& request,
   plan.binding.coordinator_epoch = state.coordinator_epoch;
   plan.binding.state_generation = state.state_generation;
   plan.binding.planned_at_ms = now_ms;
-  const std::uint64_t window = request.max_evidence_age_ms != 0 ? request.max_evidence_age_ms
-                                                                : state.policy.max_evidence_age_ms;
+  const std::uint64_t window =
+      evidence_window_ms(state.policy.max_evidence_age_ms, request.max_evidence_age_ms);
   plan.binding.valid_until_ms = window == 0 ? 0 : now_ms + window;
 
   const Status request_status = request.validate(state.limits);
@@ -604,10 +604,12 @@ PartitionPlan build_plan(FabricState& state, const PartitionRequest& request,
     } else if (!accelerator.evidence.is_observed()) {
       reject(PlanOutcome::RevalidationRequired, ExplanationCode::RejectedRevalidationRequired,
              "accelerator has no physical evidence in this runtime generation");
-    } else if (need_fresh && !accelerator.evidence.is_fresh_at(now_ms)) {
+    } else if (need_fresh && !evidence_current(accelerator.evidence, now_ms, window)) {
       reject(PlanOutcome::StaleEvidence, ExplanationCode::RejectedStaleEvidence,
-             std::string("accelerator evidence is ") +
-                 to_string(accelerator.evidence.freshness_at(now_ms)));
+             accelerator.evidence.is_fresh_at(now_ms)
+                 ? std::string("accelerator evidence is older than the freshness requirement")
+                 : std::string("accelerator evidence is ") +
+                       to_string(accelerator.evidence.freshness_at(now_ms)));
     } else if (!accelerator.is_governable_at(now_ms, need_fresh)) {
       reject(PlanOutcome::PolicyRejected, ExplanationCode::RejectedHealth,
              "accelerator is not governable under current health or readiness evidence");
@@ -630,11 +632,21 @@ PartitionPlan build_plan(FabricState& state, const PartitionRequest& request,
     } else if (!request.isolation.required.is_subset_of(accelerator.capability.isolation)) {
       reject(PlanOutcome::IsolationUnsatisfied, ExplanationCode::RejectedIsolation,
              "device cannot provide the required isolation properties");
-    } else if (state.policy.require_healthy_device && accelerator.health.stamp.is_observed() &&
-               accelerator.health.usable_at(now_ms) &&
+    } else if (!state.policy.minimum_isolation.required.is_subset_of(
+                   accelerator.capability.isolation)) {
+      reject(PlanOutcome::IsolationUnsatisfied, ExplanationCode::RejectedIsolation,
+             "device cannot provide the isolation properties policy requires");
+    } else if (state.policy.require_healthy_device &&
                accelerator.health.state != HealthState::Healthy) {
       reject(PlanOutcome::PolicyRejected, ExplanationCode::RejectedHealth,
              "policy requires a healthy device");
+    } else if (accelerator.health.state == HealthState::Degraded &&
+               !(state.policy.allow_degraded_device && request.allow_degraded_device)) {
+      reject(PlanOutcome::PolicyRejected, ExplanationCode::RejectedHealth,
+             "a degraded device needs the permission of both policy and request");
+    } else if (!request.minimum_resources.is_subset_of(requested_profile->resources)) {
+      reject(PlanOutcome::PhysicallyImpossible, ExplanationCode::RejectedInsufficientFreeCapacity,
+             "requested profile does not provide the minimum resources of the request");
     } else {
       const CapacityLedger* ledger = state.find_ledger(accelerator.id);
       if (ledger == nullptr) {
@@ -675,6 +687,27 @@ PartitionPlan build_plan(FabricState& state, const PartitionRequest& request,
         } else {
           candidate.outcome = outcome_for_classification(candidate.fragmentation.classification);
           candidate.explanation.append(candidate.fragmentation.explanation);
+        }
+        // Bounds of the policy on what one plan may do to a device.
+        const bool rebuilds = candidate.outcome == PlanOutcome::FeasibleAfterReconfiguration;
+        const std::uint64_t mutations =
+            rebuilds ? candidate.fragmentation.estimated_partition_mutations : request.count;
+        const std::uint64_t downtime =
+            candidate.fragmentation.estimated_reconfiguration_downtime_ms;
+        if (candidate.eligible && mutations > state.policy.max_partition_mutations_per_plan) {
+          candidate.outcome = PlanOutcome::PolicyRejected;
+          candidate.eligible = false;
+          candidate.explanation.add(ExplanationCode::RejectedPolicy, accelerator.id.str(),
+                                    "plan needs more partition mutations than policy allows",
+                                    static_cast<std::int64_t>(mutations));
+        } else if (candidate.eligible && rebuilds &&
+                   state.policy.max_reconfiguration_downtime_ms != 0 &&
+                   downtime > state.policy.max_reconfiguration_downtime_ms) {
+          candidate.outcome = PlanOutcome::PolicyRejected;
+          candidate.eligible = false;
+          candidate.explanation.add(ExplanationCode::RejectedDowntimeExceeded,
+                                    accelerator.id.str(),
+                                    "published downtime exceeds what policy allows");
         }
       }
     }
@@ -815,23 +848,25 @@ PartitionPlan build_plan(FabricState& state, const PartitionRequest& request,
     return plan;
   }
 
-  const CandidateEvaluation* chosen = nullptr;
+  // A copy: the explanation below is built from it while the plan grows.
+  CandidateEvaluation chosen;
   for (const CandidateEvaluation& candidate : plan.candidates) {
     if (candidate.accelerator == best_eligible_accelerator && candidate.eligible) {
-      chosen = &candidate;
+      chosen = candidate;
       break;
     }
   }
-  plan.outcome = chosen->outcome;
-  const AcceleratorRecord* accelerator = state.find_accelerator(best_eligible_accelerator);
+  plan.outcome = chosen.outcome;
+  const AcceleratorRecord& accelerator = state.accelerators.at(best_eligible_accelerator.value());
   plan.binding.accelerator = best_eligible_accelerator;
-  plan.binding.accelerator_generation = accelerator->generation;
-  plan.binding.accelerator_boot = accelerator->boot_id;
-  plan.binding.capability_generation = accelerator->capability.generation;
-  plan.binding.topology_generation = accelerator->topology_generation;
-  plan.binding.evidence_generation = accelerator->evidence.generation;
+  plan.binding.accelerator_generation = accelerator.generation;
+  plan.binding.accelerator_boot = accelerator.boot_id;
+  plan.binding.capability_generation = accelerator.capability.generation;
+  plan.binding.topology_generation = accelerator.topology_generation;
+  plan.binding.evidence_generation = accelerator.evidence.generation;
   for (const auto& entry : state.partitions) {
-    if (entry.second.accelerator == best_eligible_accelerator) {
+    if (entry.second.accelerator == best_eligible_accelerator &&
+        occupies_device(entry.second.state)) {
       plan.binding.layout.emplace_back(entry.second.id, entry.second.generation);
     }
   }
@@ -847,20 +882,20 @@ PartitionPlan build_plan(FabricState& state, const PartitionRequest& request,
   }
 
   // Detect a deterministic tie and record it.
-  std::size_t eligible_count = 0;
+  std::size_t tied_count = 0;
   for (const CandidateEvaluation& candidate : plan.candidates) {
-    if (candidate.eligible) {
-      ++eligible_count;
+    if (candidate.eligible && candidate.score.total == best_eligible_score) {
+      ++tied_count;
     }
   }
-  if (eligible_count > 1) {
+  if (tied_count > 1) {
     plan.explanation.add(ExplanationCode::TieBreak, best_eligible_accelerator.str(),
                          "lowest accelerator identity wins an exact score tie");
   }
-  plan.explanation.append(chosen->explanation);
+  plan.explanation.append(chosen.explanation);
   plan.explanation.add(ExplanationCode::CandidateChosen, best_eligible_accelerator.str(),
                        to_string(plan.outcome),
-                       static_cast<std::int64_t>(chosen->score.total));
+                       static_cast<std::int64_t>(chosen.score.total));
   plan.explanation.set_summary(std::string("plan ") + to_string(plan.outcome) + " on accelerator " +
                                best_eligible_accelerator.str());
 
@@ -891,18 +926,18 @@ PartitionPlan build_plan(FabricState& state, const PartitionRequest& request,
             PartitionId{});
   if (plan.outcome == PlanOutcome::FeasibleAfterDrain ||
       plan.outcome == PlanOutcome::FeasibleAfterReconfiguration) {
-    for (const PartitionId partition : chosen->fragmentation.partitions_to_drain) {
-      push_step(PlanStepKind::BeginDrain, false, false, accelerator->capability.drain_estimate_ms,
+    for (const PartitionId partition : chosen.fragmentation.partitions_to_drain) {
+      push_step(PlanStepKind::BeginDrain, false, false, accelerator.capability.drain_estimate_ms,
                 "reject new assignments and track outstanding work", 0, partition);
       push_step(PlanStepKind::AwaitDrainComplete, false, false,
-                accelerator->capability.drain_estimate_ms,
+                accelerator.capability.drain_estimate_ms,
                 "wait until destructive mutation is safe", 0, partition);
     }
   }
   if (plan.outcome == PlanOutcome::FeasibleAfterReconfiguration) {
     push_step(PlanStepKind::ReconfigureLayout, true,
-              accelerator->capability.requires_reset_for_reconfiguration,
-              accelerator->capability.reconfiguration_estimate_ms,
+              accelerator.capability.requires_reset_for_reconfiguration,
+              accelerator.capability.reconfiguration_estimate_ms,
               "rebuild the physical layout under a registered attempt", 0, PartitionId{});
   }
   const bool creating_during_reconfiguration =
@@ -912,9 +947,9 @@ PartitionPlan build_plan(FabricState& state, const PartitionRequest& request,
     // part of a destructive layout change inherits its reset and downtime cost.
     push_step(PlanStepKind::CreatePartition, creating_during_reconfiguration,
               creating_during_reconfiguration &&
-                  accelerator->capability.requires_reset_for_reconfiguration,
+                  accelerator.capability.requires_reset_for_reconfiguration,
               creating_during_reconfiguration
-                  ? accelerator->capability.reconfiguration_estimate_ms
+                  ? accelerator.capability.reconfiguration_estimate_ms
                   : 0,
               "create physical partition", ordinal, PartitionId{});
   }
